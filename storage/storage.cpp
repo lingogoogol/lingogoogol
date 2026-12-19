@@ -56,9 +56,70 @@ auto app() -> void
         return (std::filesystem::path{value.logfile_path} / log_filename).lexically_normal().string();
     };
     lgo::init_logfile(log_path(settings));
+    std::vector<std::string> auto_upload_paths;
+    bool auto_upload_dispatched{};
+#if defined(_WIN32)
+    {
+        const std::wstring cmdline{GetCommandLineW() ? GetCommandLineW() : L""};
+        std::vector<std::wstring> args;
+        for (std::size_t i{}; i < cmdline.size();)
+        {
+            while (i < cmdline.size() && (cmdline[i] == L' ' || cmdline[i] == L'\t')) ++i;
+            if (i >= cmdline.size()) break;
+            std::wstring token;
+            bool in_quotes{};
+            while (i < cmdline.size())
+            {
+                const wchar_t c{cmdline[i]};
+                if (!in_quotes && (c == L' ' || c == L'\t')) break;
+                if (c == L'"') { in_quotes = !in_quotes; ++i; continue; }
+                token.push_back(c);
+                ++i;
+            }
+            if (!token.empty()) args.push_back(std::move(token));
+        }
+        for (std::size_t i{}; i + 1 < args.size(); ++i)
+        {
+            if (args[i] == L"--auto-upload-list")
+            {
+                try
+                {
+                    auto content = storage_read(std::filesystem::path{args[i + 1]});
+                    if (content.starts_with("\xEF\xBB\xBF"))
+                        content.erase(0, 3);
+                    std::size_t pos_line{};
+                    while (pos_line <= content.size())
+                    {
+                        const auto nl = content.find('\n', pos_line);
+                        std::string line = (nl == std::string::npos)
+                            ? content.substr(pos_line)
+                            : content.substr(pos_line, nl - pos_line);
+                        pos_line = (nl == std::string::npos) ? (content.size() + 1) : (nl + 1);
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                            line.pop_back();
+                        std::size_t first{};
+                        while (first < line.size() && (line[first] == ' ' || line[first] == '\t'))
+                            ++first;
+                        if (first > 0) line.erase(0, first);
+                        if (line.empty() || line.front() == '#') continue;
+                        auto_upload_paths.push_back(std::move(line));
+                    }
+                }
+                catch (const std::exception& error)
+                {
+                    lgo::log_file("Failed to read auto-upload list: " + redact_sensitive_text(error.what()) + "\n");
+                }
+                break;
+            }
+        }
+    }
+#endif
     http_error_log_codes_set(storage_settings_t::parse_http_log_codes(settings.http_log_codes));
     google_batch_t::gzip_enabled_set(settings.batch_gzip);
+    if (settings.content_zstd && !content_zstd_available())
+        lgo::log_file("content_zstd ignored: this build has no zstd.\n");
     google_account_t::token_retry_limit_set(settings.network_retries);
+    network_avoid_phone_set(settings.avoid_phone_network);
     lgo::log_file("CWD: " + std::filesystem::current_path().string() + "\n");
     lgo::FreeType_t freetype;
     lgo::font_face_t::freetype_set(&freetype);
@@ -71,7 +132,7 @@ auto app() -> void
     std::map<std::string,std::size_t> font_cache{{settings.font_path,0}};
     fonts.push_back(std::make_unique<lgo::font_face_t>(settings.font_path, lgo::std_font_size.x));
     lgo::font_preference_t::default_get().assign(1, fonts.back().get());
-    lgo::engine_t engine{lgo::size_2D{1536, 1024}, "wWinMain.engine", true};
+    lgo::engine_t engine{lgo::size_2D{1536, 1024}, "lingogoogol Drive", true};
     engine.frame_rate_limit_set(settings.frame_rate_limit);
     struct font_cleanup_t
     {
@@ -91,21 +152,52 @@ auto app() -> void
     lgo::depth_tracker_t depth;
     lgo::state_t state{&engine, &depth};
     storage_runtime_t runtime{&close_app};
+    runtime.sync_spaces(settings.spaces);
+    runtime.reserve_in_flight_limit_set(settings.reserve_in_flight_limit);
     runtime.batch_request = settings.batch_request;
     runtime.batch_size = settings.batch_size;
-    runtime.reserve_in_flight_limit_set(settings.reserve_in_flight_limit);
-    auto startup_control = std::make_shared<request_control_t>();
+    // Defer network space initialization until after home() opens the window so
+    // first paint stays instant and never blocks on OAuth/network refresh.
     std::shared_ptr<storage_session_t> session;
-    std::string startup_error;
-    if (session) google_account_t::default_shared_set(session->account);
     load_state_t load_state;
     load_state.m_session = session;
     load_state.m_settings = settings;
     curl_multi_worker_t multi;
-    std::string pos{session ? session->root : ""};
+    std::string pos{};
     std::shared_ptr<lgo::divy_soft_t> progress_column;
     GUI_persistent_t persistent;
     const std::filesystem::path parallel_checkpoint{"cloud_project/parallel-setup.json"};
+    struct startup_event_t
+    {
+        std::string space_id;
+        std::string settings_root_path;
+        std::vector<std::string> accounts;
+        std::shared_ptr<storage_session_t> session;
+        std::string error;
+    };
+    struct startup_shared_t
+    {
+        std::mutex mutex;
+        std::deque<startup_event_t> ready;
+        std::set<std::string> overridden_spaces;
+        std::vector<std::shared_ptr<request_control_t>> space_controls;
+        bool cancelled{};
+        auto cancel_all() -> void
+        {
+            std::vector<std::shared_ptr<request_control_t>> snapshot;
+            {
+                std::lock_guard lock{mutex};
+                cancelled = true;
+                snapshot = space_controls;
+            }
+            for (const auto& control : snapshot)
+                if (control) control->cancel();
+        }
+    };
+    auto startup_shared{std::make_shared<startup_shared_t>()};
+    std::future<void> startup_job;
+    auto startup_control{std::make_shared<request_control_t>()};
+    std::deque<std::string> pending_auto_clears;
     struct settings_result_t
     {
         storage_settings_t settings;
@@ -134,34 +226,116 @@ auto app() -> void
     std::size_t parallel_total{}, parallel_displayed{};
     std::shared_ptr<lgo::text_line_scroll_std_t> settings_text;
     std::shared_ptr<progress_button_t> settings_retry, settings_cancel, settings_confirm;
-    std::shared_ptr<lgo::std_liney_t> settings_separator, clear_separator;
+    std::shared_ptr<lgo::std_liney_t> settings_separator;
     std::future<std::string> clear_job;
     auto clear_control{std::make_shared<request_control_t>()};
     std::shared_ptr<storage_session_t> clearing_session;
     std::atomic_uint64_t clear_progress{}, clear_total{};
-    std::shared_ptr<lgo::text_line_scroll_std_t> clear_text;
-    std::shared_ptr<progress_button_t> clear_retry;
-    std::shared_ptr<progress_button_t> clear_cancel, clear_confirm;
+    struct active_clear_ui_t
+    {
+        std::string space_id;
+        std::string clear_id;
+        std::shared_ptr<lgo::text_line_scroll_std_t> text;
+        std::shared_ptr<progress_button_t> retry, cancel, confirm;
+        std::shared_ptr<lgo::std_liney_t> separator;
+        std::shared_ptr<bool> dismissed;
+    };
+    std::optional<active_clear_ui_t> active_clear;
+    auto clear_user_cancelled{std::make_shared<std::atomic_bool>(false)};
+    auto clear_cancel_persisted{std::make_shared<std::atomic_bool>(false)};
+    auto clear_cancel_err_mutex{std::make_shared<std::mutex>()};
+    auto clear_cancel_marker_err{std::make_shared<std::string>()};
+    auto clear_target_space_id{std::make_shared<std::string>()};
+    auto clear_target_clear_id{std::make_shared<std::string>()};
+    auto clear_target_accounts{std::make_shared<std::set<std::string>>()};
+    auto clear_cancel_write_mutex{std::make_shared<std::mutex>()};
+    auto finalize_clear_user_cancel = [&runtime,
+                                       user_cancelled = clear_user_cancelled,
+                                       persisted = clear_cancel_persisted,
+                                       err_mutex = clear_cancel_err_mutex,
+                                       cancel_err = clear_cancel_marker_err,
+                                       space_id_ptr = clear_target_space_id,
+                                       clear_id_ptr = clear_target_clear_id,
+                                       accounts_ptr = clear_target_accounts,
+                                       write_mutex = clear_cancel_write_mutex]() noexcept
+    {
+        std::lock_guard write_lock{*write_mutex};
+        if (!user_cancelled->load() || persisted->load()) return;
+        std::string sid, cid;
+        std::set<std::string> accs;
+        {
+            std::lock_guard err_lock{*err_mutex};
+            sid = *space_id_ptr;
+            cid = *clear_id_ptr;
+            accs = *accounts_ptr;
+        }
+        if (sid.empty() || cid.empty()) return;
+        std::string raw_err;
+        if (runtime.mark_clear_user_cancelled(sid, cid, accs, raw_err))
+        {
+            persisted->store(true);
+            std::lock_guard err_lock{*err_mutex};
+            cancel_err->clear();
+        }
+        else
+        {
+            const auto safe_err{redact_sensitive_text(raw_err)};
+            lgo::log_file("Clear cancel marker write failed: " + safe_err + "\n");
+            std::lock_guard err_lock{*err_mutex};
+            *cancel_err = safe_err;
+        }
+    };
     // Completed clear rows remain independent of later clears. Input callbacks
     // only mark rows; removing their controls during input dispatch is unsafe.
-    std::deque<std::pair<std::uint64_t, std::shared_ptr<bool>>> clear_rows;
-    std::shared_ptr<bool> clear_dismissed;
-    bool clear_restart{};
+    struct clear_row_entry_t
+    {
+        std::uint64_t row_id{};
+        std::string space_id;
+        std::string clear_id;
+        std::shared_ptr<bool> dismissed;
+        std::shared_ptr<lgo::text_line_scroll_std_t> text;
+        std::shared_ptr<progress_button_t> retry;
+    };
+    std::vector<clear_row_entry_t> clear_rows;
+    struct clear_retry_request_t
+    {
+        std::string space_id;
+        std::string clear_id;
+        std::vector<std::string> accounts;
+        std::shared_ptr<bool> row_dismissed;
+        std::shared_ptr<lgo::text_line_scroll_std_t> row_text;
+        std::shared_ptr<progress_button_t> row_retry;
+    };
+    std::optional<clear_retry_request_t> clear_retry_request;
     struct shutdown_t
     {
         storage_runtime_t& runtime;
         load_state_t& tasks;
         curl_multi_worker_t& multi;
         GUI_persistent_t& gui;
-        std::shared_ptr<request_control_t> settings, clear;
+        std::shared_ptr<request_control_t> settings, clear, startup;
+        std::shared_ptr<startup_shared_t> startup_shared;
+        std::function<void()> on_clear_shutdown;
+        std::future<void>* startup_job{};
+        std::future<settings_result_t>* settings_job{};
+        std::future<cloud_result_t>* cloud_job{};
+        std::future<std::string>* clear_job{};
         bool stopped{};
+        ~shutdown_t()
+        {
+            try { stop(); }
+            catch (const std::exception& error)
+            { lgo::log_file("Shutdown save failed: " + redact_sensitive_text(error.what()) + "\n"); }
+        }
         auto stop() -> void
         {
             if(std::exchange(stopped,true))return;
             close_app = true;
             tasks.m_restore_cancel->store(true);
-            settings->cancel();
-            clear->cancel();
+            if (settings) settings->cancel();
+            if (clear) clear->cancel();
+            if (startup) startup->cancel();
+            if (startup_shared) startup_shared->cancel_all();
             for (auto& listing : gui.m_listings)
                 listing.control->cancel();
             // Shutdown cancellation is deliberately not saved as user cancellation.
@@ -172,25 +346,21 @@ auto app() -> void
                 task->m_control->cancel();
             runtime.stop();
             multi.stop();
-            for(const auto& list:{&tasks.m_task_list,&tasks.m_finished_tasks})
-                for(const auto& task:*list)
-                {
-                    if(auto upload=std::dynamic_pointer_cast<upload_task_t>(task))
-                    {
-                        if(upload->m_prepared.valid())upload->m_prepared.wait();
-                        if(upload->m_allocation.valid())upload->m_allocation.wait();
-                        if(upload->m_linked.valid())upload->m_linked.wait();
-                    }
-                    if(auto download=std::dynamic_pointer_cast<download_task_t>(task))
-                        if(download->m_prepared.valid())download->m_prepared.wait();
-                    if(auto directory=std::dynamic_pointer_cast<directory_task_t>(task))
-                        if(directory->m_operation.valid())directory->m_operation.wait();
-                    if(task->m_journal)task->m_journal->wait();
-                }
+            // Drain background jobs before local controls and runtime unwind.
+            if (startup_job && startup_job->valid()) try { startup_job->wait(); } catch (...) {}
+            if (settings_job && settings_job->valid()) try { settings_job->wait(); } catch (...) {}
+            if (cloud_job && cloud_job->valid()) try { cloud_job->wait(); } catch (...) {}
+            if (clear_job && clear_job->valid()) try { clear_job->wait(); } catch (...) {}
+            if (tasks.m_restore_job.valid()) tasks.m_restore_job.wait();
+            for (const auto* list : {&tasks.m_task_list, &tasks.m_finished_tasks})
+                for (const auto& task : *list)
+                    if (task->m_journal) task->m_journal->wait();
+            if (on_clear_shutdown) on_clear_shutdown();
         }
-        ~shutdown_t(){try{stop();}catch(const std::exception& error){lgo::log_file(std::string{"Shutdown save failed: "}+error.what()+"\n");}}
-    } shutdown{runtime, load_state, multi, persistent, settings_control, clear_control};
-    home(&engine, &state, &persistent, &progress_column, &load_state, &multi, session ? session->queue.get() : nullptr, &pos);
+    } shutdown{runtime, load_state, multi, persistent, settings_control, clear_control, startup_control,
+               startup_shared, finalize_clear_user_cancel, &startup_job, &settings_job, &cloud_job, &clear_job};
+    auto initial_queue{session ? session->primary_queue() : nullptr};
+    home(&engine, &state, &persistent, &progress_column, &load_state, &multi, initial_queue.get(), &pos);
     std::string settings_task_name;
     std::deque<std::pair<std::uint64_t,std::shared_ptr<bool>>> settings_rows;
     bool restore_after_login{};
@@ -255,6 +425,7 @@ auto app() -> void
         settings_writes.retry();
         settings_writes.push([copy=settings]{copy.save();});
         load_state.m_settings = settings;
+        runtime.sync_spaces(settings.spaces);
     };
     auto suspend_space = [&](const std::string& id)
     {
@@ -266,7 +437,6 @@ auto app() -> void
             if (listing.session && listing.session->storage_id==id) listing.control->cancel();
         if (persistent.m_clipboard && persistent.m_clipboard->session->storage_id==id)
             persistent.m_clipboard.reset();
-        multi.interrupt();
     };
     auto start_settings = [&](storage_settings_t candidate, std::string name,
                               std::function<std::shared_ptr<storage_session_t>()> work,
@@ -283,59 +453,73 @@ auto app() -> void
         persistent.m_switching=true;
         settings_job=std::async(std::launch::async,
             [candidate=std::move(candidate),work=std::move(work),reopen_space_menu,finished_setup=std::move(finished_setup),
-             operation,control=settings_control]
+             operation,control=settings_control,&settings_writes]
             {
                 const auto start=std::chrono::steady_clock::now();
-                lgo::log_file(std::format("[{:%FT%T}Z] operation started: {}\n",std::chrono::system_clock::now(),operation));
+                lgo::log_file(std::format("[{:%FT%T}Z] operation started: {}\n",std::chrono::system_clock::now(),redact_sensitive_text(operation)));
                 try
                 {
+                    settings_writes.wait();
                     auto session=work();
                     control->activity_set("保存空間設定");
                     candidate.save();
                     lgo::log_file(std::format("[{:%FT%T}Z] operation completed: {} elapsed={}ms\n",
-                        std::chrono::system_clock::now(),operation,
+                        std::chrono::system_clock::now(),redact_sensitive_text(operation),
                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count()));
                     return settings_result_t{candidate,std::move(session),reopen_space_menu,finished_setup};
                 }
                 catch(const std::exception& error)
                 {
                     lgo::log_file(std::format("[{:%FT%T}Z] operation failed: {} stage={} reason={}\n",
-                        std::chrono::system_clock::now(),operation,control->activity(),error.what()));
+                        std::chrono::system_clock::now(),redact_sensitive_text(operation),redact_sensitive_text(control->activity()),redact_sensitive_text(error.what())));
                     throw;
                 }
             });
     };
     persistent.m_apply_settings = [&](storage_settings_t candidate)
     {
-        start_settings(candidate,"更新設定",[&,candidate,current=load_state.m_session]
+        if (!font_cache.contains(candidate.font_path))
+        {
+            auto next_font = std::make_unique<lgo::font_face_t>(candidate.font_path,lgo::std_font_size.x);
+            font_cache.emplace(candidate.font_path, fonts.size());
+            fonts.push_back(std::move(next_font));
+        }
+        start_settings(candidate,"更新設定",[&runtime, prior_root = settings.root_path, candidate, current=load_state.m_session, control=settings_control]
         {
             std::filesystem::create_directories(candidate.logfile_path);
-            const auto probe_path=std::filesystem::path{candidate.logfile_path}/
-                (".storage-write-test."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-            std::ofstream probe{probe_path,std::ios::binary};
-            if(!probe)throw std::runtime_error{"無法寫入日誌資料夾"};
-            probe.close();std::filesystem::remove(probe_path);
-            if (current && candidate.root_path!=settings.root_path)
-                return runtime.open_space(candidate,*std::ranges::find(candidate.spaces,current->storage_id,&storage_space_t::id),settings_control);
+        const auto probe_path=std::filesystem::path{candidate.logfile_path}/
+            (".storage-write-test."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::ofstream probe{probe_path,std::ios::binary};
+        if (!probe) throw std::runtime_error{"無法寫入日誌資料夾"};
+        probe.close();
+        std::filesystem::remove(probe_path);
+            if (current && candidate.root_path!=prior_root)
+                return runtime.open_space(candidate,*std::ranges::find(candidate.spaces,current->storage_id,&storage_space_t::id),control);
             return current;
         }, false);
     };
     auto sign_in = [&](std::string id)
     {
+        {
+            std::lock_guard lock{startup_shared->mutex};
+            startup_shared->overridden_spaces.insert(id);
+        }
         auto candidate=settings;
         auto& space=*std::ranges::find(candidate.spaces,id,&storage_space_t::id);
         space.signed_in=true;
         candidate.selected_space=id;
-        start_settings(candidate,"登入空間："+space.name,[&,candidate,space]
+        start_settings(candidate,"登入空間："+space.name,[&runtime, candidate, space, control=settings_control]
         {
-            for (const auto& current : runtime.signed_in_sessions())
-                if (current->storage_id==space.id) return current;
-            return runtime.open_space(candidate,space,settings_control);
+            return runtime.open_space(candidate,space,control);
         });
     };
     auto sign_out = [&](std::string id, bool remove_space, std::string remove_account)
     {
         if (settings_job.valid() || cloud_job.valid() || clearing_session) return;
+        {
+            std::lock_guard lock{startup_shared->mutex};
+            startup_shared->overridden_spaces.insert(id);
+        }
         auto candidate=settings;
         auto found=std::ranges::find(candidate.spaces,id,&storage_space_t::id);
         if (found==candidate.spaces.end()) return;
@@ -348,7 +532,7 @@ auto app() -> void
         if (candidate.selected_space==id) candidate.selected_space.clear();
         suspend_space(id);
         start_settings(candidate,remove_space ? "移除空間："+name : remove_account.empty() ? "登出空間："+name : "移除服務帳戶關聯",
-            [&,candidate,current,id,remove_space]
+            [&runtime, candidate, current, id, remove_space]
         {
             runtime.sign_out(id);
             if (remove_space) std::filesystem::remove(std::filesystem::path{candidate.root_path}/id);
@@ -401,16 +585,18 @@ auto app() -> void
         persistent.m_switching=true;
         cloud_job=std::async(std::launch::async,std::move(work));
     };
-    auto run_parallel = [&](nlohmann::json setup, std::shared_ptr<google_oauth_user_t> user)
+    auto run_parallel = [&](nlohmann::json setup, std::shared_ptr<google_oauth_user_t> user,
+                            bool reauthorize = false)
     {
         const auto counts = setup.at("counts").get<std::vector<std::size_t>>();
         parallel_completed->store(0);
         begin_cloud("建立並行配置",
-            [setup=std::move(setup),counts,user=std::move(user),path=settings.account_path,
+            [setup=std::move(setup),counts,user=std::move(user),path=settings.account_path,reauthorize,
              control=settings_control,completed=parallel_completed]() mutable
         {
             if (!user)
-                user = google_oauth_user_t::restore(path,setup.at("email"),oauth_purpose_t::cloud);
+                user = reauthorize ? google_oauth_user_t::login(path,control,oauth_purpose_t::cloud)
+                    : google_oauth_user_t::restore(path,setup.at("email"),oauth_purpose_t::cloud);
             if (setup.at("user")!=user->storage_id())
                 throw std::runtime_error{"請使用原先配置的 Google 帳戶："+setup.at("email").get<std::string>()};
             cloud_result_t result{cloud_result_t::kind_t::parallel_ready,user};
@@ -420,6 +606,37 @@ auto app() -> void
         });
         parallel_total=std::accumulate(counts.begin(),counts.end(),std::size_t{});
         parallel_displayed=std::numeric_limits<std::size_t>::max();
+    };
+    auto confirm_parallel = [&](const std::shared_ptr<google_oauth_user_t>& user, std::string target,
+                                std::vector<std::size_t> counts)
+    {
+        const auto name = target.empty() ? "預設空間" : space_by_id(target).name;
+        const auto total = std::accumulate(counts.begin(), counts.end(), std::size_t{});
+        persistent.m_dialog_queue.push_back([&, user, target = std::move(target), name, counts = std::move(counts), total]
+        {
+            persistent.m_dialog = std::make_unique<lgo::modal_dialog_t>(&engine, &depth, "確認並行配置",
+                std::vector<std::string>{name + " · " + user->address(),
+                    "將建立 " + std::to_string(counts.size()) + " 個專案、" + std::to_string(total) + " 個服務帳戶。"},
+                std::vector<std::pair<std::string, std::string>>{}, "建立並開啟");
+            persistent.m_dialog_done = [&, user, target, counts](bool accepted, const auto&)
+            {
+                if (!accepted) return true;
+                try
+                {
+                    if (std::filesystem::exists(parallel_checkpoint))
+                        throw std::runtime_error{"已有未完成的並行配置"};
+                    std::random_device random;
+                    const auto id = storage_digest(user->storage_id() + std::to_string(random()) +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+                    auto setup = nlohmann::json{{"id", id}, {"space", target}, {"user", user->storage_id()},
+                        {"email", user->address()}, {"counts", counts}};
+                    storage_atomic_write(parallel_checkpoint, setup.dump());
+                    run_parallel(std::move(setup), user);
+                    return true;
+                }
+                catch (const std::exception& error) { persistent.m_dialog->error(error.what()); return false; }
+            };
+        });
     };
     auto configure_parallel = [&](const std::shared_ptr<google_oauth_user_t>& user, std::string target)
     {
@@ -451,40 +668,17 @@ auto app() -> void
                     if (counts.size()==1) counts.resize(projects_to_create,counts.front());
                     if (counts.size()!=projects_to_create)
                         throw std::runtime_error{"請輸入一個帳戶數，或為每個專案各輸入一個"};
-                    const auto total=std::accumulate(counts.begin(),counts.end(),std::size_t{});
-                    persistent.m_dialog_queue.push_back([&,user,target,name,counts=std::move(counts),total]
-                    {
-                        persistent.m_dialog=std::make_unique<lgo::modal_dialog_t>(&engine,&depth,"確認並行配置",
-                            std::vector<std::string>{name+" · "+user->address(),
-                                "將建立 "+std::to_string(counts.size())+" 個專案、"+std::to_string(total)+" 個服務帳戶。"},
-                            std::vector<std::pair<std::string,std::string>>{},"建立並開啟");
-                        persistent.m_dialog_done=[&,user,target,counts](bool accepted,const auto&)
-                        {
-                            if (!accepted) return true;
-                            try
-                            {
-                                if (std::filesystem::exists(parallel_checkpoint))
-                                    throw std::runtime_error{"已有未完成的並行配置"};
-                                std::random_device random;
-                                const auto id=storage_digest(user->storage_id()+std::to_string(random())+
-                                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-                                auto setup=nlohmann::json{{"id",id},{"space",target},{"user",user->storage_id()},
-                                    {"email",user->address()},{"counts",counts}};
-                                storage_atomic_write(parallel_checkpoint,setup.dump());
-                                run_parallel(std::move(setup),user);
-                                return true;
-                            }
-                            catch (const std::exception& error) { persistent.m_dialog->error(error.what()); return false; }
-                        };
-                    });
+                    confirm_parallel(user, target, std::move(counts));
                     return true;
                 }
                 catch (const std::exception& error) { persistent.m_dialog->error(error.what()); return false; }
             };
         });
     };
-    auto start_parallel = [&](std::string target)
+    std::optional<std::vector<std::size_t>> pending_parallel_counts;
+    auto start_parallel = [&](std::string target, std::optional<std::vector<std::size_t>> preset = std::nullopt)
     {
+        pending_parallel_counts = std::move(preset);
         begin_cloud("讀取 Google 使用者",[path=settings.account_path,target=std::move(target)]
         {
             cloud_result_t result{cloud_result_t::kind_t::parallel_users};
@@ -493,12 +687,12 @@ auto app() -> void
             return result;
         });
     };
-    auto resume_parallel = [&]
+    auto resume_parallel = [&](bool reauthorize)
     {
         auto setup=nlohmann::json::parse(storage_read(parallel_checkpoint));
         const auto target=setup.at("space").get<std::string>();
         if (!target.empty()) space_by_id(target);
-        run_parallel(std::move(setup),{});
+        run_parallel(std::move(setup),{},reauthorize);
     };
     auto select_project = [&](std::string project)
     {
@@ -590,9 +784,13 @@ auto app() -> void
                     menu_page=menu_page_t::links;
                     if (space.signed_in)
                     {
+                        {
+                            std::lock_guard lock{startup_shared->mutex};
+                            startup_shared->overridden_spaces.insert(editing_space);
+                        }
                         auto candidate=settings;
-                        start_settings(candidate,"更新空間服務帳戶",[&,candidate,space]
-                        { return runtime.open_space(candidate,space,settings_control); });
+                        start_settings(candidate,"更新空間服務帳戶",[&runtime, candidate, space, control=settings_control]
+                        { return runtime.open_space(candidate,space,control); });
                     }
                     else show_menu();
                 }}}});
@@ -612,9 +810,11 @@ auto app() -> void
         std::vector<action_t> actions;
         if (menu_page==menu_page_t::spaces)
         {
-            const bool pending=std::filesystem::exists(parallel_checkpoint);
-            actions.emplace_back("繼續配置",std::function<void()>{});
-            if(pending)actions.back().second=[&] { resume_parallel(); };
+            if (std::filesystem::exists(parallel_checkpoint))
+            {
+                actions.emplace_back("繼續配置",[&] { resume_parallel(false); });
+                actions.emplace_back("重新授權",[&] { resume_parallel(true); });
+            }
             actions.emplace_back("新增空間",[&]
             {
                 name_dialog("新增空間","空間名稱",[&](std::string name)
@@ -694,7 +894,7 @@ auto app() -> void
         {
             actions.emplace_back("返回",[&]
             {
-                menu_page=menu_page==menu_page_t::parallel_users ? menu_page_t::spaces :
+                menu_page=menu_page==menu_page_t::parallel_users ? menu_page_t::links :
                     menu_page==menu_page_t::links ? menu_page_t::spaces :
                     menu_page==menu_page_t::users ? menu_page_t::links :
                     menu_page==menu_page_t::projects ? menu_page_t::users : menu_page_t::projects;
@@ -703,8 +903,12 @@ auto app() -> void
             if (menu_page==menu_page_t::links)
             {
                 actions.emplace_back("擴充並行",std::function<void()>{});
-                if(!std::filesystem::exists(parallel_checkpoint))
-                    actions.back().second=[&] { start_parallel(editing_space); };
+                if (!std::filesystem::exists(parallel_checkpoint))
+                    actions.back().second = [&] { start_parallel(editing_space); };
+                if (!std::filesystem::exists(parallel_checkpoint))
+                    for (const auto n : sa_preset_counts())
+                        actions.emplace_back("+" + std::to_string(n) + " SA", [&, n]
+                            { start_parallel(editing_space, sa_preset_project_counts(n)); });
                 actions.emplace_back("新增帳戶",[&] { menu_page=menu_page_t::users; show_menu(); });
             }
             else if (menu_page==menu_page_t::users || menu_page==menu_page_t::parallel_users)
@@ -760,27 +964,53 @@ auto app() -> void
     };
     auto update_account_status = [&] { persistent.m_account_status(bool(load_state.m_session)); };
     update_account_status();
-    if (!startup_error.empty()) persistent.m_directory_status->set_text("空間登入失敗："+startup_error);
-    persistent.m_clear_account = [&]
+    auto begin_clear = [&](std::shared_ptr<storage_session_t> target_session,
+                           std::optional<std::string> expected_clear_id = std::nullopt,
+                           std::string* reject_reason = nullptr,
+                           bool require_existing = false) -> bool
     {
-        if (!load_state.m_session || clear_job.valid() || settings_job.valid())
-            return;
-        if (clear_retry) clear_retry->hide();
-        if (clear_separator) clear_separator->hide();
-        if (clear_confirm && clear_retry)
-            clear_confirm->set_pos(clear_retry->get_pos());
+        if (!target_session || clear_job.valid() || settings_job.valid() || cloud_job.valid())
+        {
+            if (reject_reason) *reject_reason = "另一個操作仍在執行，請稍後再試";
+            return false;
+        }
+        std::set<std::string> session_accounts;
+        for (const auto& [addr, unused] : target_session->accounts)
+            session_accounts.insert(addr);
+        std::string clear_id, prepare_err;
+        if (!runtime.prepare_clear_checkpoint(
+                target_session->storage_id, session_accounts, expected_clear_id, clear_id, prepare_err,
+                require_existing))
+        {
+            const auto safe_err{redact_sensitive_text(prepare_err)};
+            if (reject_reason) *reject_reason = safe_err;
+            lgo::log_file("Rejected clear start: " + safe_err + "\n");
+            if (persistent.m_directory_status)
+                persistent.m_directory_status->set_text(safe_err);
+            return false;
+        }
+        std::vector<std::string> target_accounts(session_accounts.begin(), session_accounts.end());
         clear_control->cancelled = false;
         clear_control->retry();
-        clearing_session = load_state.m_session;
-        for (const auto& active : runtime.signed_in_sessions())
-            if (std::ranges::any_of(active->accounts,[&](const auto& entry)
-                { return clearing_session->accounts.contains(entry.first); })) active->clearing=true;
-        persistent.m_reset_view();
+        *clear_user_cancelled = false;
+        *clear_cancel_persisted = false;
+        clearing_session = target_session;
+        const auto target_space_id = target_session->storage_id;
+        {
+            std::lock_guard err_lock{*clear_cancel_err_mutex};
+            clear_cancel_marker_err->clear();
+            *clear_target_space_id = target_space_id;
+            *clear_target_clear_id = clear_id;
+            *clear_target_accounts = session_accounts;
+        }
+        runtime.mark_clearing(target_session, true);
+        if (load_state.m_session == clearing_session)
+            persistent.m_reset_view();
         clear_progress = 0;
         clear_total = 0;
         clear_control->retry_limit = load_state.m_settings.network_retries;
         for (auto& listing : persistent.m_listings)
-            listing.control->cancel();
+            if (listing.session == clearing_session) listing.control->cancel();
         std::vector<std::shared_ptr<load_task_t>> cancelled;
         auto account_tasks{load_state.m_task_list};
         account_tasks.insert(account_tasks.end(), load_state.m_finished_tasks.begin(), load_state.m_finished_tasks.end());
@@ -796,114 +1026,312 @@ auto app() -> void
             storage_content_depth, progress_column->space_x(lgo::std_margin), lgo::std_margin,
             lgo::alignment_2D{lgo::alignment_x::left, lgo::alignment_y::top})};
         auto row{progress_column->get_object_shared<lgo::divy_flex_soft_t>(row_id)};
-        clear_dismissed = std::make_shared<bool>(false);
-        clear_rows.emplace_back(row_id, clear_dismissed);
-        clear_text = row->add_object_shared<lgo::text_line_scroll_std_t>(
+        active_clear_ui_t ui;
+        ui.space_id = target_space_id;
+        ui.clear_id = clear_id;
+        ui.dismissed = std::make_shared<bool>(false);
+        ui.text = row->add_object_shared<lgo::text_line_scroll_std_t>(
             storage_content_depth, "清除：列出關聯帳戶全部 Drive 檔案", lgo::std_red_light, lgo::size_1D{256}, false);
         auto clear_actions{row->add_object_shared<lgo::divx_soft_t>(
             storage_content_depth, lgo::div_create_from_member{},
             lgo::size_1D{lgo::font_preference_t::default_get()[0]->leading_get()}, lgo::std_margin,
             row->space_x(lgo::std_margin),
             lgo::alignment_2D{lgo::alignment_x::left, lgo::alignment_y::top})};
-        clear_retry = clear_actions->add_object_shared<progress_button_t>(
+        auto row_retry_holder = std::make_shared<std::weak_ptr<progress_button_t>>();
+        ui.retry = clear_actions->add_object_shared<progress_button_t>(
             storage_content_depth,
-            [&]
+            [&, space_id = target_space_id, cid = clear_id, accounts = std::move(target_accounts),
+             row_dismissed = ui.dismissed, row_text = ui.text, row_retry_holder]
             {
                 runtime.retry_accounts();
-                if (clear_job.valid()) clear_control->retry();
-                else clear_restart = true;
+                if (clear_job.valid() && active_clear &&
+                    active_clear->space_id == space_id && active_clear->clear_id == cid)
+                    clear_control->retry();
+                else
+                    clear_retry_request = clear_retry_request_t{
+                        space_id, cid, accounts, row_dismissed, row_text, row_retry_holder->lock()};
             },
             "重試", lgo::std_white, lgo::size_1D{32});
-        clear_retry->hide();
-        clear_separator = clear_actions->add_object_shared<lgo::std_liney_t>(
+        *row_retry_holder = ui.retry;
+        ui.retry->hide();
+        clear_rows.push_back({row_id, target_space_id, clear_id, ui.dismissed, ui.text, ui.retry});
+        ui.separator = clear_actions->add_object_shared<lgo::std_liney_t>(
             storage_content_depth, lgo::size_1D{lgo::font_preference_t::default_get()[0]->leading_get()}, lgo::std_white);
-        clear_separator->hide();
-        clear_cancel = clear_actions->add_object_shared<progress_button_t>(
-            storage_content_depth, [&] { clear_control->cancel(); }, "取消", lgo::std_white, lgo::size_1D{32});
-        clear_confirm = clear_actions->add_object_ghost_shared<progress_button_t>(
-            storage_content_depth, [dismissed = clear_dismissed] { *dismissed = true; },
+        ui.separator->hide();
+        ui.cancel = clear_actions->add_object_shared<progress_button_t>(
+            storage_content_depth,
+            [user_cancelled = clear_user_cancelled, control = clear_control]
+            {
+                *user_cancelled = true;
+                control->cancel();
+            },
+            "取消", lgo::std_white, lgo::size_1D{32});
+        ui.confirm = clear_actions->add_object_ghost_shared<progress_button_t>(
+            storage_content_depth, [dismissed = ui.dismissed] { *dismissed = true; },
             "確定", lgo::std_white, lgo::size_1D{32});
-        clear_confirm->set_tooltip("移除此清除工作的結果列。");
-        clear_cancel->set_tooltip("停止清除；已刪除的雲端資料無法復原。");
-        clear_confirm->hide();
+        ui.confirm->hide();
         // Hidden ordinary children still reserve their layout slots. Running
         // cancel and terminal confirm share the first slot with retry; network
         // failure moves cancel to the second slot beside the separator.
-        clear_cancel->set_pos(clear_retry->get_pos());
-        clear_confirm->set_pos(clear_retry->get_pos());
+        ui.cancel->set_pos(ui.retry->get_pos());
+        ui.confirm->set_pos(ui.retry->get_pos());
+        active_clear = std::move(ui);
         clear_job = std::async(std::launch::async,
-                               [&, target = clearing_session, cancelled]
+                               [&runtime, &multi, target = std::move(target_session),
+                                control = clear_control, finalize_clear_user_cancel,
+                                cancelled = std::move(cancelled), clear_id,
+                                &clear_progress, &clear_total]
                                {
-                                   // Do not delete while an old upload/publication can still mutate Drive.
-                                   for (auto& task : cancelled)
+                                   try
                                    {
-                                       if (auto upload = std::dynamic_pointer_cast<upload_task_t>(task))
+                                       // Do not delete while an old upload/publication can still mutate Drive.
+                                       for (const auto& task : cancelled)
                                        {
-                                           if (upload->m_prepared.valid())
-                                               upload->m_prepared.wait();
-                                           if (upload->m_allocation.valid()) upload->m_allocation.wait();
-                                           if (upload->m_linked.valid())
-                                               upload->m_linked.wait();
+                                           if (auto upload = std::dynamic_pointer_cast<upload_task_t>(task))
+                                           {
+                                               if (upload->m_prepared.valid())
+                                                   upload->m_prepared.wait();
+                                               upload->wait_allocations();
+                                               if (upload->m_linked.valid())
+                                                   upload->m_linked.wait();
+                                           }
+                                           if (auto download = std::dynamic_pointer_cast<download_task_t>(task))
+                                               if (download->m_prepared.valid())
+                                                   download->m_prepared.wait();
+                                           if (auto operation = std::dynamic_pointer_cast<directory_task_t>(task))
+                                               if (operation->m_operation.valid()) operation->m_operation.wait();
+                                           while (multi.pending(task->m_control))
+                                           {
+                                               if (control->cancelled)
+                                                   throw std::runtime_error{"Clear cancelled."};
+                                               std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                                           }
                                        }
-                                       if (auto download = std::dynamic_pointer_cast<download_task_t>(task))
-                                           if (download->m_prepared.valid())
-                                               download->m_prepared.wait();
-                                       if (auto operation = std::dynamic_pointer_cast<directory_task_t>(task))
-                                           if (operation->m_operation.valid()) operation->m_operation.wait();
-                                       while (multi.pending(task->m_control))
-                                       {
-                                           if (clear_control->cancelled)
-                                               throw std::runtime_error{"Clear cancelled."};
-                                           std::this_thread::sleep_for(std::chrono::milliseconds{5});
-                                       }
+                                       return runtime.clear(target, control, clear_progress, clear_total, clear_id);
                                    }
-                                   return runtime.clear(target, clear_control, clear_progress, clear_total);
+                                   catch (...)
+                                   {
+                                       finalize_clear_user_cancel();
+                                       throw;
+                                   }
                                });
+        return true;
     };
+    persistent.m_clear_account = [&] { begin_clear(load_state.m_session); };
     auto restore_available_tasks = [&]
     {
         restore_tasks(&load_state,[&](const nlohmann::json& intent) -> std::shared_ptr<storage_session_t>
         {
             for (const auto& active : runtime.signed_in_sessions())
-                if (active->storage_id==intent.at("account_namespace").get<std::string>()) return active;
+                if (!active->clearing && active->storage_id==intent.at("account_namespace").get<std::string>()) return active;
             return {};
         });
     };
-    if(std::ranges::any_of(settings.spaces,[](const auto& space){return space.signed_in;}))
-        start_settings(settings,"載入帳戶與續傳紀錄",[&runtime,initial=settings,control=settings_control]
-        {
-            std::shared_ptr<storage_session_t> selected;
-            std::exception_ptr failure;
-            for(const auto& space:initial.spaces)if(space.signed_in)
+    if (std::ranges::any_of(settings.spaces, &storage_space_t::signed_in))
+    {
+        persistent.m_directory_status->set_text("開啟空間中");
+        startup_job = std::async(std::launch::async,
+            [&runtime, startup_settings = settings, control = startup_control, shared = startup_shared]() mutable
             {
-                if(control->cancelled)throw std::runtime_error{"操作已取消"};
-                try{auto active=runtime.open_space(initial,space,control);if(space.id==initial.selected_space)selected=std::move(active);}
-                catch(...){failure=std::current_exception();}
-            }
-            if(!selected && failure)std::rethrow_exception(failure);
-            return selected;
-        },false);
-    else restore_available_tasks();
-    if (session && std::filesystem::exists("clear."+storage_digest(session->storage_id)))
-        persistent.m_clear_account();
-    while (!message_loop(&engine, &persistent, &multi, &load_state, load_state.m_session ? load_state.m_session->queue.get() : nullptr))
+                std::vector<storage_space_t> ordered;
+                for (const auto& space : startup_settings.spaces)
+                    if (space.signed_in && space.id == startup_settings.selected_space)
+                        ordered.push_back(space);
+                for (const auto& space : startup_settings.spaces)
+                    if (space.signed_in && space.id != startup_settings.selected_space)
+                        ordered.push_back(space);
+                const std::size_t worker_count = std::min<std::size_t>(ordered.size(), 4);
+                std::atomic_size_t next_index{0};
+                auto worker_fn = [&]
+                {
+                    while (!control->cancelled)
+                    {
+                        const auto idx = next_index.fetch_add(1);
+                        if (idx >= ordered.size()) break;
+                        const auto& space = ordered[idx];
+                        std::shared_ptr<request_control_t> space_control;
+                        {
+                            std::lock_guard lock{shared->mutex};
+                            if (shared->cancelled || shared->overridden_spaces.contains(space.id))
+                                continue;
+                            space_control = std::make_shared<request_control_t>();
+                            shared->space_controls.push_back(space_control);
+                        }
+                        space_control->retry_limit = (startup_settings.network_retries >= 0)
+                            ? std::min(startup_settings.network_retries, 1)
+                            : 1;
+                        startup_event_t ev{space.id, startup_settings.root_path, space.accounts, {}, {}};
+                        try
+                        {
+                            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+                            ev.session = runtime.open_space(startup_settings, space, space_control, false, deadline);
+                        }
+                        catch (const std::exception& error)
+                        {
+                            ev.error = redact_sensitive_text(error.what());
+                        }
+                        std::lock_guard lock{shared->mutex};
+                        shared->ready.push_back(std::move(ev));
+                    }
+                };
+                std::vector<std::thread> workers;
+                workers.reserve(worker_count);
+                for (std::size_t w = 0; w < worker_count; ++w)
+                    workers.emplace_back(worker_fn);
+                for (auto& t : workers)
+                    if (t.joinable()) t.join();
+            });
+    }
+    while ([&]
+    {
+        auto frame_queue{load_state.m_session ? load_state.m_session->primary_queue() : nullptr};
+        return !message_loop(&engine, &persistent, &multi, &load_state, frame_queue.get());
+    }())
     {
         using namespace std::chrono_literals;
+        {
+            std::deque<startup_event_t> events;
+            {
+                std::lock_guard lock{startup_shared->mutex};
+                events.swap(startup_shared->ready);
+            }
+            for (auto& ev : events)
+            {
+                bool overridden{};
+                {
+                    std::lock_guard lock{startup_shared->mutex};
+                    overridden = startup_shared->overridden_spaces.contains(ev.space_id);
+                }
+                const auto space_it = std::ranges::find(settings.spaces, ev.space_id, &storage_space_t::id);
+                const auto existing = runtime.signed_in_sessions();
+                const bool stale_or_overridden{
+                    overridden || space_it == settings.spaces.end() || !space_it->signed_in ||
+                    ev.settings_root_path != settings.root_path || space_it->accounts != ev.accounts ||
+                    std::ranges::any_of(existing, [&](const auto& s) { return s->storage_id == ev.space_id; })
+                };
+                if (stale_or_overridden)
+                {
+                    if (ev.session) runtime.discard_pending_session(ev.session);
+                    continue;
+                }
+                if (ev.session)
+                {
+                    if (!runtime.register_session(ev.session))
+                    {
+                        runtime.discard_pending_session(ev.session);
+                        continue;
+                    }
+                    if (!load_state.m_session && !persistent.m_switching && ev.space_id == settings.selected_space)
+                    {
+                        load_state.m_session = ev.session;
+                        pos = ev.session->root;
+                        google_account_t::default_shared_set(ev.session->account);
+                        update_account_status();
+                        persistent.m_refresh();
+                        if (persistent.m_directory_status &&
+                            persistent.m_directory_status->get_text() == "開啟空間中")
+                            persistent.m_directory_status->set_text("");
+                    }
+                    restore_available_tasks();
+                    const auto marker_path{ std::filesystem::path{"clear." + storage_digest(ev.space_id)} };
+                    if (std::filesystem::exists(marker_path))
+                    {
+                        bool user_cancelled{};
+                        try
+                        {
+                            const auto marker = nlohmann::json::parse(storage_read(marker_path), nullptr, false);
+                            user_cancelled = marker.is_object() && marker.value("user_cancelled", false);
+                        }
+                        catch (...) {}
+                        if (!user_cancelled)
+                            pending_auto_clears.push_back(ev.space_id);
+                    }
+                }
+                else if (!ev.error.empty())
+                {
+                    lgo::log_file("Startup space open failed: " + ev.error + "\n");
+                    if (ev.space_id == settings.selected_space && !load_state.m_session)
+                        persistent.m_directory_status->set_text("空間登入失敗：" + ev.error);
+                }
+            }
+        }
+        if (startup_job.valid() && startup_job.wait_for(0s) == std::future_status::ready)
+        {
+            try
+            {
+                startup_job.get();
+                if (persistent.m_directory_status &&
+                    persistent.m_directory_status->get_text() == "開啟空間中")
+                    persistent.m_directory_status->set_text("");
+            }
+            catch (const std::exception& error)
+            {
+                const auto safe_err{ redact_sensitive_text(error.what()) };
+                lgo::log_file("Startup task failed: " + safe_err + "\n");
+                if (!load_state.m_session)
+                    persistent.m_directory_status->set_text("空間登入失敗：" + safe_err);
+            }
+        }
+        while (!clearing_session && !clear_job.valid() && !settings_job.valid() && !cloud_job.valid() &&
+               !pending_auto_clears.empty())
+        {
+            const auto next_space_id = std::move(pending_auto_clears.front());
+            pending_auto_clears.pop_front();
+            const auto space_it = std::ranges::find(settings.spaces, next_space_id, &storage_space_t::id);
+            if (space_it == settings.spaces.end() || !space_it->signed_in) continue;
+            std::shared_ptr<storage_session_t> active_target;
+            for (const auto& active : runtime.signed_in_sessions())
+                if (active->storage_id == next_space_id) { active_target = active; break; }
+            if (!active_target) continue;
+            std::set<std::string> session_accounts;
+            for (const auto& [addr, unused] : active_target->accounts) session_accounts.insert(addr);
+            const auto ck = storage_inspect_clear_checkpoint(next_space_id, session_accounts);
+            if (!ck.exists || ck.user_cancelled) continue;
+            if (!ck.valid || !ck.accounts_match)
+            {
+                lgo::log_file("Skipping auto-clear resume: " + ck.error + "\n");
+                if (persistent.m_directory_status)
+                    persistent.m_directory_status->set_text(ck.error);
+                continue;
+            }
+            const auto auto_cid = ck.clear_id.empty() ? std::nullopt : std::optional<std::string>{ck.clear_id};
+            if (begin_clear(active_target, auto_cid, nullptr, true))
+                break;
+        }
+        if (!auto_upload_dispatched && !auto_upload_paths.empty() &&
+            load_state.m_session && !load_state.m_session->clearing &&
+            !persistent.m_switching && !clear_job.valid() &&
+            !settings_job.valid() && !cloud_job.valid() && pending_auto_clears.empty() &&
+            !std::filesystem::exists("clear." + storage_digest(load_state.m_session->storage_id)))
+        {
+            auto_upload_dispatched = true;
+            const std::string target_root{load_state.m_session->root};
+            std::size_t dispatched{};
+            for (const auto& upload_path : auto_upload_paths)
+            {
+                try
+                {
+                    begin_upload_batch(&load_state, load_state.m_session,
+                                       std::vector<std::string>{upload_path}, target_root);
+                    ++dispatched;
+                }
+                catch (const std::exception& error)
+                {
+                    lgo::log_file("Auto-upload queue failed: " + redact_sensitive_text(error.what()) + "\n");
+                }
+            }
+            lgo::log_file("Auto-upload dispatched " + std::to_string(dispatched) + " task(s).\n");
+            if (persistent.m_directory_status && dispatched > 0)
+                persistent.m_directory_status->set_text("已自動排入 " + std::to_string(dispatched) + " 項備份上傳");
+        }
 #if defined(__ANDROID__)
-        // A foreground service keeps the process alive while transfers run in the background.
         android_set_transfers_active(!load_state.m_task_list.empty());
 #endif
-        if (cloud_job.valid() && parallel_total)
+        if (cloud_job.valid() && parallel_total && parallel_displayed!=parallel_completed->load())
         {
             parallel_displayed=parallel_completed->load();
             settings_text->set_text("建立並行配置（服務帳戶 "+std::to_string(parallel_displayed)+
-                "/"+std::to_string(parallel_total)+"）"+
-                (settings_control->wait_status().empty() ? "" : " · "+settings_control->wait_status()),false);
-        }
-        else if(cloud_job.valid())
-        {
-            const auto wait=settings_control->wait_status();
-            settings_text->set_text(settings_task_name+"（"+(wait.empty() ? "處理中" : wait)+"）",false);
+                "/"+std::to_string(parallel_total)+"）",false);
         }
         if (cloud_job.valid() && cloud_job.wait_for(0s)==std::future_status::ready)
         {
@@ -929,7 +1357,11 @@ auto app() -> void
                     show_menu();
                 }
                 else if (result.kind==cloud_result_t::kind_t::parallel_login)
-                    configure_parallel(result.user,result.setup.get<std::string>());
+                {
+                    if (auto counts = std::exchange(pending_parallel_counts, std::nullopt))
+                        confirm_parallel(result.user, result.setup.get<std::string>(), std::move(*counts));
+                    else configure_parallel(result.user,result.setup.get<std::string>());
+                }
                 else if (result.kind==cloud_result_t::kind_t::parallel_ready)
                 {
                     if (settings_control->cancelled) throw std::runtime_error{"操作已取消"};
@@ -948,8 +1380,8 @@ auto app() -> void
                             found->accounts.push_back(address);
                     found->signed_in=true;
                     candidate.selected_space=found->id;
-                    start_settings(candidate,"開啟空間："+found->name,[&,candidate,space=*found]
-                    { return runtime.open_space(candidate,space,settings_control); },false,id);
+                    start_settings(candidate,"開啟空間："+found->name,[&runtime, candidate, space=*found, control=settings_control]
+                    { return runtime.open_space(candidate,space,control); },false,id);
                 }
                 else if (result.kind==cloud_result_t::kind_t::terms_opened)
                 {
@@ -1016,8 +1448,9 @@ auto app() -> void
             }
             catch (const std::exception& error)
             {
+                const auto safe_err{redact_sensitive_text(error.what())};
                 settings_text->set_text(settings_control->cancelled ? "已取消："+settings_task_name :
-                    "失敗："+settings_task_name+"（"+error.what()+"）",false);
+                    "失敗："+settings_task_name+"（"+safe_err+"）",false);
                 persistent.m_directory_status->set_text(settings_control->cancelled ? "操作已取消" : "帳戶操作失敗");
                 if (std::filesystem::exists(parallel_checkpoint)) menu_page=menu_page_t::spaces;
                 show_menu();
@@ -1028,19 +1461,15 @@ auto app() -> void
             try
             {
                 auto result{settings_job.get()};
-                const bool font_changed=result.settings.font_path!=settings.font_path;
-                if(font_changed && !font_cache.contains(result.settings.font_path))
-                {
-                    // FreeType and glyph/GPU caches are GUI-owned. Keep this
-                    // operation here, but never rebuild fonts on a space switch.
-                    font_cache[result.settings.font_path]=fonts.size();
-                    fonts.push_back(std::make_unique<lgo::font_face_t>(result.settings.font_path,lgo::std_font_size.x));
-                }
+                const bool font_changed{result.settings.font_path != settings.font_path};
                 const auto next_log_path = log_path(result.settings);
                 if (next_log_path!=lgo::get_logfile_path()) lgo::init_logfile(next_log_path);
                 http_error_log_codes_set(storage_settings_t::parse_http_log_codes(result.settings.http_log_codes));
                 google_batch_t::gzip_enabled_set(result.settings.batch_gzip);
+                if (result.settings.content_zstd && !content_zstd_available())
+                    lgo::log_file("content_zstd ignored: this build has no zstd.\n");
                 google_account_t::token_retry_limit_set(result.settings.network_retries);
+                network_avoid_phone_set(result.settings.avoid_phone_network);
                 const bool changed_location{!result.session || !load_state.m_session ||
                     result.session->storage_id != load_state.m_session->storage_id ||
                     result.settings.root_path != settings.root_path ||
@@ -1050,28 +1479,29 @@ auto app() -> void
                     persistent.m_reset_view();
                     pos = result.session ? result.session->root : "";
                 }
+                if (result.settings.root_path != settings.root_path)
+                    runtime.invalidate_stale_root_sessions(result.settings.root_path);
                 settings = result.settings;
                 load_state.m_settings = settings;
+                runtime.sync_spaces(settings.spaces);
                 if (!result.finished_setup.empty())
                 {
-                    storage_background([checkpoint=parallel_checkpoint,id=result.finished_setup]
-                    {
-                        std::error_code error;
-                        if(std::filesystem::remove(checkpoint,error))std::filesystem::remove_all(std::filesystem::path{"cloud_project/parallel"}/id,error);
-                        if(error)lgo::log_file("Parallel setup checkpoint cleanup failed: "+error.message()+"\n");
-                    });
+                    std::error_code error;
+                    if (std::filesystem::remove(parallel_checkpoint,error))
+                        std::filesystem::remove_all(std::filesystem::path{"cloud_project/parallel"}/result.finished_setup,error);
+                    if (error) lgo::log_file("Parallel setup checkpoint cleanup failed: "+error.message()+"\n");
                 }
-                runtime.batch_request = settings.batch_request;
-                runtime.batch_size = settings.batch_size;
                 runtime.reserve_in_flight_limit_set(settings.reserve_in_flight_limit);
                 engine.frame_rate_limit_set(settings.frame_rate_limit);
+                runtime.batch_request = settings.batch_request;
+                runtime.batch_size = settings.batch_size;
                 load_state.m_session = result.session;
                 google_account_t::default_shared_set(result.session ? result.session->account : nullptr);
                 update_account_status();
                 restore_after_login = bool(result.session);
-                if(font_changed)
+                if (font_changed)
                 {
-                    lgo::font_preference_t::default_get().assign(1,fonts.at(font_cache.at(settings.font_path)).get());
+                    lgo::font_preference_t::default_get().assign(1, fonts.at(font_cache.at(settings.font_path)).get());
                     persistent.set_directory_header_font(settings.font_path);
                     lgo::text_line_t::reload_fonts();
                 }
@@ -1083,10 +1513,11 @@ auto app() -> void
             }
             catch (const std::exception& error)
             {
+                const auto safe_err{redact_sensitive_text(error.what())};
                 persistent.m_directory_status->set_text("空間或設定操作失敗");
                 settings_text->set_text(settings_control->cancelled ?
-                    "已取消："+settings_task_name : "失敗："+settings_task_name+"（"+error.what()+"）",false);
-                lgo::log_file(std::string{"Space/settings operation failed: "} + error.what() + "\n");
+                    "已取消："+settings_task_name : "失敗："+settings_task_name+"（"+safe_err+"）",false);
+                lgo::log_file(std::string{"Space/settings operation failed: "} + safe_err + "\n");
                 if (std::filesystem::exists(parallel_checkpoint))
                 {
                     menu_page=menu_page_t::spaces;
@@ -1100,7 +1531,8 @@ auto app() -> void
             settings_confirm->show();
             persistent.m_switching = false;
         }
-        if (restore_after_login && !std::ranges::any_of(load_state.m_finished_tasks,
+        if (restore_after_login && !load_state.m_restore_job.valid() && load_state.m_restore_queue.empty() &&
+            !std::ranges::any_of(load_state.m_finished_tasks,
             [](const auto& task){ return task->m_result==task_result_t::signed_out; }))
         {
             restore_available_tasks();
@@ -1126,51 +1558,101 @@ auto app() -> void
                 settings_cancel->set_pos(settings_retry->get_pos());
             }
         }
-        const auto retire_rows=[&](auto& rows)
+        const auto deadline = std::chrono::steady_clock::now() + 2ms;
+        std::size_t retired{};
+        std::erase_if(settings_rows, [&](const auto& row)
         {
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds{2};
-            auto remaining=std::min<std::size_t>(32,rows.size());
-            while(remaining-- && !rows.empty() && std::chrono::steady_clock::now()<deadline)
-            {
-                auto row=std::move(rows.front());rows.pop_front();
-                if(*row.second)progress_column->remove_object(row.first);
-                else rows.push_back(std::move(row));
-            }
-        };
-        retire_rows(settings_rows);
-        if (clear_restart)
+            if (!*row.second || retired >= 32 || std::chrono::steady_clock::now() >= deadline) return false;
+            progress_column->remove_object(row.first);
+            ++retired;
+            return true;
+        });
+        if (clear_retry_request)
         {
-            clear_restart = false;
-            *clear_dismissed = true;
-            persistent.m_clear_account();
-        }
-        retire_rows(clear_rows);
-        if (clear_job.valid())
-        {
-            const auto second_slot{clear_separator->get_pos() +
-                lgo::size_2D{clear_separator->get_size().x + lgo::std_margin.x, 0}};
-            if (clear_control->cancelled)
+            auto req{std::exchange(clear_retry_request, std::nullopt)};
+            if (clear_job.valid() || settings_job.valid() || cloud_job.valid())
             {
-                clear_text->set_text("清除：取消中", false);
-                clear_retry->hide();
-                clear_cancel->hide();
-                clear_separator->hide();
-            }
-            else if (clear_control->paused)
-            {
-                clear_text->set_text("清除失敗：" + clear_control->reason(), false);
-                clear_retry->show();
-                clear_separator->show();
-                clear_cancel->set_pos(second_slot);
+                if (req->row_text)
+                    req->row_text->set_text("清除重試失敗：另一個操作仍在執行，請稍後再試", false);
             }
             else
             {
-                clear_retry->hide();
-                clear_separator->hide();
-                clear_cancel->set_pos(clear_retry->get_pos());
-                clear_text->set_text("清除：" + std::to_string(clear_progress.load()) + "/" +
-                                         std::to_string(clear_total.load())+
-                                         (clear_control->wait_status().empty() ? "" : "（"+clear_control->wait_status()+"）"), false);
+                std::shared_ptr<storage_session_t> matched;
+                for (const auto& active : runtime.signed_in_sessions())
+                    if (active->storage_id == req->space_id) { matched = active; break; }
+                if (!matched)
+                {
+                    if (req->row_text)
+                        req->row_text->set_text("清除重試失敗：空間已登出或移除", false);
+                }
+                else
+                {
+                    std::vector<std::string> current_accounts;
+                    for (const auto& [addr, unused] : matched->accounts)
+                        current_accounts.push_back(addr);
+                    if (current_accounts != req->accounts)
+                    {
+                        if (req->row_retry) req->row_retry->hide();
+                        if (req->row_text)
+                            req->row_text->set_text("清除重試失敗：空間關聯帳戶已變更，請重新發起清除", false);
+                    }
+                    else
+                    {
+                        std::string reject_reason;
+                        if (begin_clear(matched, req->clear_id, &reject_reason))
+                        {
+                            if (req->row_retry) req->row_retry->hide();
+                            if (req->row_text)
+                                req->row_text->set_text("清除重試已於新列進行中", false);
+                        }
+                        else
+                        {
+                            if (reject_reason.find("原清除作業已結束") != std::string::npos ||
+                                reject_reason.find("紀錄") != std::string::npos)
+                            {
+                                if (req->row_retry) req->row_retry->hide();
+                            }
+                            if (req->row_text)
+                                req->row_text->set_text(
+                                    "清除重試失敗：" + (reject_reason.empty() ? std::string{"無法重新啟動清除"} : reject_reason),
+                                    false);
+                        }
+                    }
+                }
+            }
+        }
+        std::erase_if(clear_rows, [&](const auto& row)
+        {
+            if (!row.dismissed || !*row.dismissed) return false;
+            progress_column->remove_object(row.row_id);
+            return true;
+        });
+        if (clear_job.valid() && active_clear)
+        {
+            auto& ui = *active_clear;
+            const auto second_slot{ui.separator->get_pos() +
+                lgo::size_2D{ui.separator->get_size().x + lgo::std_margin.x, 0}};
+            if (clear_control->cancelled)
+            {
+                ui.text->set_text("清除：取消中", false);
+                ui.retry->hide();
+                ui.cancel->hide();
+                ui.separator->hide();
+            }
+            else if (clear_control->paused)
+            {
+                ui.text->set_text("清除失敗：" + redact_sensitive_text(clear_control->reason()), false);
+                ui.retry->show();
+                ui.separator->show();
+                ui.cancel->set_pos(second_slot);
+            }
+            else
+            {
+                ui.retry->hide();
+                ui.separator->hide();
+                ui.cancel->set_pos(ui.retry->get_pos());
+                ui.text->set_text("清除：" + std::to_string(clear_progress.load()) + "/" +
+                                         std::to_string(clear_total.load()), false);
             }
             if (clear_job.wait_for(0s) == std::future_status::ready)
             {
@@ -1178,29 +1660,63 @@ auto app() -> void
                 try
                 {
                     auto root{clear_job.get()};
-                    runtime.cleared(clearing_session, root);
-                    pos = root;
-                    clear_text->set_text("清除完成", false);
+                    runtime.cleared(clearing_session, root, ui.clear_id);
+                    if (load_state.m_session == clearing_session)
+                        pos = root;
+                    ui.text->set_text("清除完成", false);
+                    for (auto& old_row : clear_rows)
+                    {
+                        if (old_row.space_id == ui.space_id && old_row.dismissed != ui.dismissed)
+                        {
+                            if (old_row.retry) old_row.retry->hide();
+                            if (old_row.text) old_row.text->set_text("清除已完成", false);
+                        }
+                    }
                     persistent.m_refresh();
                 }
                 catch (const std::exception& error)
                 {
-                    failed = !clear_control->cancelled;
-                    clear_text->set_text(clear_control->cancelled ? "清除：已取消" :
-                        std::string{"清除未完成："} + error.what(), false);
+                    runtime.mark_clearing(clearing_session, false);
+                    const bool user_cancelled_now = *clear_user_cancelled;
+                    failed = !clear_control->cancelled && !user_cancelled_now;
+                    const auto safe_err{redact_sensitive_text(error.what())};
+                    if (user_cancelled_now)
+                    {
+                        finalize_clear_user_cancel();
+                        std::string marker_err;
+                        {
+                            std::lock_guard err_lock{*clear_cancel_err_mutex};
+                            marker_err = *clear_cancel_marker_err;
+                        }
+                        ui.text->set_text(marker_err.empty()
+                            ? std::string{"清除：已取消"}
+                            : std::string{"清除：已取消（無法寫入取消標記："} + marker_err + "）", false);
+                    }
+                    else
+                    {
+                        ui.text->set_text(clear_control->cancelled ? "清除：已取消" :
+                            std::string{"清除未完成："} + safe_err, false);
+                    }
                 }
-                clear_cancel->hide();
-                clear_retry->hide();
-                clear_separator->hide();
-                clear_confirm->set_pos(clear_retry->get_pos());
+                {
+                    std::lock_guard err_lock{*clear_cancel_err_mutex};
+                    clear_target_space_id->clear();
+                    clear_target_clear_id->clear();
+                    clear_target_accounts->clear();
+                }
+                ui.cancel->hide();
+                ui.retry->hide();
+                ui.separator->hide();
+                ui.confirm->set_pos(ui.retry->get_pos());
                 if (failed)
                 {
-                    clear_retry->show();
-                    clear_separator->show();
-                    clear_confirm->set_pos(second_slot);
+                    ui.retry->show();
+                    ui.separator->show();
+                    ui.confirm->set_pos(second_slot);
                 }
-                clear_confirm->show();
+                ui.confirm->show();
                 clearing_session.reset();
+                active_clear.reset();
             }
         }
         lgo::text_line_t::pending_load();
@@ -1222,7 +1738,8 @@ auto report_error(std::string_view title, const std::exception& error) noexcept 
 {
     try
     {
-        const std::string message{std::string{title} + ": " + error.what() +
+        const std::string safe_err{redact_sensitive_text(error.what())};
+        const std::string message{std::string{title} + ": " + safe_err +
                                   "\nSee the configured logfile directory for details."};
         lgo::log_file(message + "\n");
 #if defined(_WIN32)

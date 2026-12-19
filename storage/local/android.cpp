@@ -178,6 +178,15 @@ namespace storage_local
     }
 
     auto exists(const std::string& path) -> bool { return stat(path).kind != 0; }
+    auto kind(const std::string& path) -> kind_t
+    {
+        switch (stat(path).kind)
+        {
+            case 1: return kind_t::file;
+            case 2: return kind_t::directory;
+            default: return kind_t::other;
+        }
+    }
 
     auto size(const std::string& path) -> std::uint64_t
     {

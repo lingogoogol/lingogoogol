@@ -9,10 +9,15 @@ target_sources(
     PRIVATE
         .cpp
         directory.cpp
+        disk.cpp
         space.cpp
         progress.cpp
         preparation.cpp
+        lanes.cpp
+        engine.cpp
+        download.cpp
         request.cpp
+        pipeline.cpp
 )
 
 target_link_libraries(

@@ -11,6 +11,7 @@ target_sources(
 add_subdirectory(oauth)
 add_subdirectory(cloud)
 add_subdirectory(account)
+add_subdirectory(limiter)
 add_subdirectory(easy)
 add_subdirectory(batch)
 add_subdirectory(drive)

@@ -19,4 +19,11 @@ target_link_libraries(
         lgo.dev
         lgo.io.file
         storage.http.curl.curl
+        storage.http.network
 )
+
+if(LGO_BUILD_CONTENT_TESTS)
+    add_executable(retry-after-test "${PROJECT_SOURCE_DIR}/tests/retry_after.cpp")
+    target_link_libraries(retry-after-test PRIVATE common storage.http.curl.easy)
+    add_test(NAME retry-after COMMAND retry-after-test)
+endif()

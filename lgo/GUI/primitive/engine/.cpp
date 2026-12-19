@@ -21,6 +21,7 @@ import external.GLFW;
 
 import lgo.math.vec;
 import lgo.io.file;
+import lgo.GUI.misc;
 import lgo.GUI.Vulkan;
 
 namespace lgo {
@@ -61,6 +62,7 @@ namespace lgo {
         try
         {
             // Win32's modal move/size loop blocks glfwPollEvents(); repaint before it returns.
+            engine->redraw();
             engine->render_frame();
         }
         catch (...)
@@ -74,6 +76,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback(ptr->m_callback_mouse_enter, entered);
@@ -86,6 +89,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        if (ptr->m_cursor_highlight) ptr->redraw();
         try
         {
             call_callback
@@ -102,6 +106,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback
@@ -120,6 +125,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         if (x == 0 && y != 0 && (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
                                 glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS))
         {
@@ -142,6 +148,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback(ptr->m_callback_key, key, action, mod);
@@ -154,11 +161,29 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback(ptr->m_callback_cha, static_cast<char32_t>(codepoint));
         }
         catch (const vk::DeviceLostError&) { ptr->device_lost(); }
+        catch (...) { ptr->m_refresh_error = std::current_exception(); }
+    }
+
+    auto engine_t::GLFW_callback_drop(GLFWwindow* window, int count, const char** paths) -> void
+    {
+        auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
+        if (!ptr || ptr->m_recovering || ptr->m_refresh_error || count <= 0 || !paths) return;
+        try
+        {
+            std::vector<std::string> batch;
+            batch.reserve(static_cast<std::size_t>(count));
+            for (int i{ 0 }; i < count; ++i)
+            {
+                if (paths[i] && *paths[i]) batch.emplace_back(paths[i]);
+            }
+            if (!batch.empty()) ptr->m_pending_drops.push_back(std::move(batch));
+        }
         catch (...) { ptr->m_refresh_error = std::current_exception(); }
     }
 
@@ -409,6 +434,7 @@ namespace lgo {
             glfwSetScrollCallback(m_window, GLFW_callback_wheel);
             glfwSetKeyCallback(m_window, GLFW_callback_key);
             glfwSetCharCallback(m_window, GLFW_callback_char);
+            glfwSetDropCallback(m_window, GLFW_callback_drop);
 #if defined(__ANDROID__)
             glfwSetWindowSurfaceCallbackANDROID(m_window, GLFW_callback_surface);
             glfwSetTouchDragCallbackANDROID(m_window, GLFW_callback_touch_drag);
@@ -423,7 +449,7 @@ namespace lgo {
         {
             // A throwing constructor does not run ~engine_t. Release static GPU
             // resources and native handles while the Vulkan members are alive.
-            rect_primitive_t::uninit();
+            rect_primitive_t::shutdown();
             release_device();
             m_surface.clear();
             m_debug_messenger.clear();
@@ -850,6 +876,7 @@ namespace lgo {
                 try { m_device.waitIdle(); }
                 catch (const vk::DeviceLostError&) {}
             }
+            drain_retired_rects();
             for (auto* rect : m_rect_primitive)
             {
                 rect->release_gpu();
@@ -1069,6 +1096,7 @@ namespace lgo {
         {
             m_callback_window_resize(m_window_size);
         }
+        redraw();
         // Even unchanged rectangles need new normalized coordinates; keep text in logical pixels.
         for (auto* rect : m_rect_primitive)
         {
@@ -1080,6 +1108,7 @@ namespace lgo {
     {
         m_recovering = true;
         glfwSetWindowRefreshCallback(m_window, nullptr);
+        glfwSetDropCallback(m_window, nullptr);
         const char* cleanup_error{};
         try
         {
@@ -1109,9 +1138,10 @@ namespace lgo {
         // Exception unwinding can destroy GUI owners without calling hide().
         // The engine still owns their tracked primitives and must destroy them
         // before the device, including partially built resources.
+        drain_retired_rects();
         for (auto* rect : m_rect_primitive) delete rect;
         m_rect_primitive.clear();
-        rect_primitive_t::uninit();
+        rect_primitive_t::shutdown();
         release_device();
         m_surface.clear();
         m_debug_messenger.clear();
@@ -1123,10 +1153,30 @@ namespace lgo {
 
     auto engine_t::message_loop() -> bool
     {
-        glfwPollEvents();
+        using namespace std::chrono_literals;
+        if (m_redraw && !m_hidden && !m_device_lost) glfwPollEvents();
+        else
+        {
+            // Sleep until there is input. Right after a change, animations may still run.
+            const bool moving{ std::chrono::steady_clock::now() - m_drawn < 250ms };
+            const auto wait{ moving ? std::min<std::chrono::milliseconds>(m_idle_wait, 10ms) : m_idle_wait };
+            glfwWaitEventsTimeout(std::chrono::duration<double>(wait).count());
+        }
         if (m_refresh_error)
         {
             std::rethrow_exception(std::exchange(m_refresh_error, {}));
+        }
+        if (!m_pending_drops.empty())
+        {
+            auto drops{ std::move(m_pending_drops) };
+            m_pending_drops.clear();
+            if (m_callback_drop)
+            {
+                for (auto& batch : drops)
+                {
+                    m_callback_drop(std::move(batch));
+                }
+            }
         }
         if (m_device_lost && !glfwWindowShouldClose(m_window))
         {
@@ -1139,9 +1189,11 @@ namespace lgo {
         if (!render_visible())
         {
             // Keep processing transfers and close/restore events while no pixels are visible.
+            m_hidden = true;
             glfwWaitEventsTimeout(0.05);
             return glfwWindowShouldClose(m_window);
         }
+        if (std::exchange(m_hidden, false)) redraw();
         const auto remaining=std::chrono::duration<double>(m_next_frame-std::chrono::steady_clock::now()).count();
         if (remaining>0)
         {
@@ -1165,17 +1217,25 @@ namespace lgo {
         m_next_frame=std::chrono::steady_clock::now()+m_frame_interval;
         try
         {
+            using namespace std::chrono_literals;
             update_window_size();
-            // Refresh the displayed rate on both regular frames and Win32 modal-loop repaints.
-            if (m_callback_frame_rate)
+            const auto now{std::chrono::steady_clock::now()};
+            // Showing another rate needs a frame itself, so it must not happen in each of them.
+            if (m_callback_frame_rate && now - m_rate_reported >= 1s)
             {
+                m_rate_reported = now;
                 m_callback_frame_rate(frame_rate());
             }
-            const auto now{std::chrono::steady_clock::now()};
             const auto elapsed{std::chrono::duration<double>(now - m_animation_time).count()};
             m_animation_time = now;
             call_callback(m_callback_frame, elapsed);
-            draw();
+            if (m_redraw.exchange(false))
+            {
+                const auto frame{m_frame_number};
+                draw();
+                if (m_frame_number == frame) redraw();  // not presented, so try again
+                else m_drawn = now;
+            }
         }
         catch (...)
         {
@@ -1280,10 +1340,11 @@ namespace lgo {
     }
 
     auto engine_t::draw() -> void
-    try
     {
         auto gpu_guard{ gpu_lock() };
-        if (m_device_lost || m_recovering) return;
+        try
+        {
+            if (m_device_lost || m_recovering) return;
         int width{}, height{};
         glfwGetFramebufferSize(m_window, &width, &height);
         if (width <= 0 || height <= 0)
@@ -1300,6 +1361,11 @@ namespace lgo {
         }
         // Use finite waits so events and transfers keep progressing on timeouts.
         if (m_device.waitForFences(*m_fence, vk::True, 50'000'000) == vk::Result::eTimeout) return;
+        drain_retired_rects();
+        for (auto* rect : m_rect_primitive)
+        {
+            rect->flush_vertex_if_dirty();
+        }
         std::size_t semaphore_index{ m_frame_number % m_swap_chain_image.size() };
         vk::Result result{};
         std::uint32_t image_index{};
@@ -1351,8 +1417,9 @@ namespace lgo {
             vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests,
             vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests
         );
-        const vk::ClearColorValue clear_color(0.0f, 0.0f, 0.0f, 1.0f);
-        const vk::ClearDepthStencilValue clear_depth(1.0f, 0);
+        const auto bg_clear{ color_from_srgb(13, 17, 23) };
+        const vk::ClearValue clear_color{vk::ClearColorValue{bg_clear.R, bg_clear.G, bg_clear.B, 1.0f}};
+        const vk::ClearValue clear_depth{vk::ClearDepthStencilValue{1.0f, 0}};
         const vk::Rect2D render_area
         {
             .offset{ 0, 0 },
@@ -1480,18 +1547,26 @@ namespace lgo {
         return;
     }
 
-    catch (const vk::DeviceLostError&)
-    {
-        device_lost();
-    }
-    catch (const vk::SurfaceLostKHRError&)
-    {
-        m_surface_lost = true;
-        device_lost();
-    }
-    catch (const vk::OutOfDateKHRError&)
-    {
-        m_swap_chain_dirty = true;
+        catch (const vk::DeviceLostError&)
+        {
+            device_lost();
+        }
+        catch (const vk::SurfaceLostKHRError&)
+        {
+            try
+            {
+                if (*m_command_queue) m_command_queue.waitIdle();
+            }
+            catch (const vk::DeviceLostError&)
+            {
+            }
+            m_surface_lost = true;
+            device_lost();
+        }
+        catch (const vk::OutOfDateKHRError&)
+        {
+            m_swap_chain_dirty = true;
+        }
     }
 
     auto engine_t::gpu_lock() const -> std::unique_lock<std::recursive_mutex>
@@ -1499,12 +1574,22 @@ namespace lgo {
         return std::unique_lock{ m_gpu_mutex };
     }
 
+    auto engine_t::drain_retired_rects() noexcept -> void
+    {
+        auto gpu_guard{ gpu_lock() };
+        for (auto* rect : m_retired_rects) delete rect;
+        m_retired_rects.clear();
+    }
+
     auto engine_t::flush() -> void
     {
         auto gpu_guard{ gpu_lock() };
-        if (m_device_lost) return;
-        try { m_command_queue.waitIdle(); }
-        catch (const vk::DeviceLostError&) { device_lost(); }
+        if (*m_command_queue)
+        {
+            try { m_command_queue.waitIdle(); }
+            catch (const vk::DeviceLostError&) { device_lost(); }
+        }
+        drain_retired_rects();
         return;
     }
 
@@ -1643,6 +1728,11 @@ namespace lgo {
         m_callback_frame_rate = std::move(callback);
     }
 
+    auto engine_t::callback_drop_set(std::function<void(std::vector<std::string>)> callback) -> void
+    {
+        m_callback_drop = std::move(callback);
+    }
+
     auto engine_t::get_cursor_pos() -> pos_2D
     {
         double cursor_pos_x_double{}, cursor_pos_y_double{};
@@ -1703,16 +1793,17 @@ namespace lgo {
         auto gpu_guard{ gpu_lock() };
         auto out{ std::make_unique<rect_primitive_t>(rect) };
         m_rect_primitive.emplace(out.get());
+        redraw();
         return out.release();
     }
 
     auto engine_t::remove_rect(rect_primitive_t* in) -> void
     {
         std::unique_lock lock{ m_gpu_mutex };
-        // Keep ownership registered if the idle wait throws a fatal API error.
-        flush();
-        m_rect_primitive.erase(in);
-        delete in;
+        if (!in) return;
+        if (m_rect_primitive.erase(in))
+            m_retired_rects.push_back(in);
+        redraw();
         return;
     }
     

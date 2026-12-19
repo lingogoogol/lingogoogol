@@ -107,6 +107,7 @@ set(VCPKG_DYNAMIC_INCLUDE_DIR "C:/lingogoogol/application/vcpkg/installed/x64-wi
 target_include_directories(
     common
     INTERFACE
+        "${PROJECT_SOURCE_DIR}"
         "../source/"
         "../include/"
         ${VCPKG_STATIC_INCLUDE_DIR}
