@@ -622,8 +622,8 @@ namespace
         auto text{preparing ? "準備" + label : std::move(label)};
         if (task->m_journal)
         {
-            const auto saved=task->m_journal->saved_progress();
-            task->m_saved_progress=saved.is_null() ? 0 : saved.value("progress",std::uint64_t{});
+            const auto saved=task->m_journal->progress("task");
+            task->m_saved_progress=saved ? saved->value("progress",std::uint64_t{}) : 0;
             task->m_control->user_paused=task->m_journal->field("user_paused").value_or(false).get<bool>();
             if (task->m_saved_progress)
                 text = "續傳：" + std::to_string(task->m_saved_progress) + "B " + text;
