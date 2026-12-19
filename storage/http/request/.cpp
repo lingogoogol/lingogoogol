@@ -64,13 +64,19 @@ auto http_request_t::body_get() const -> std::string
 
 auto http_request_t::body_set(std::string body) -> void
 {
-    m_body = body;
+    m_body = std::move(body);
     return;
 }
 
 auto http_request_t::to_str() const -> std::string
 {
     std::string out{};
+    append_to(out);
+    return out;
+}
+
+auto http_request_t::append_to(std::string& out) const -> void
+{
     out += m_method + " " + m_path;
     if (!m_query.empty())
     {
@@ -99,6 +105,6 @@ auto http_request_t::to_str() const -> std::string
             out += name + ": " + value + "\r\n";
     }
     out += "Content-Length: " + std::to_string(m_body.size()) + "\r\n";
-    out += "\r\n" + m_body;
-    return out;
+    out += "\r\n";
+    out += m_body;
 }

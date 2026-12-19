@@ -426,20 +426,18 @@ auto google_batch_t::authorization_rejected() const -> bool
 
 auto google_batch_t::body_generate() -> void
 {
-    m_body = "--" + m_boundary + "\r\n";
+    const auto boundary = "--" + m_boundary + "\r\n";
+    m_body = boundary;
     m_count = 0;
-    for (auto i : m_part)
+    for (const auto& [id, part] : m_part)
     {
-        if (i.second.m_valid)
-        {
-            continue;
-        }
-        std::string content{ i.second.m_request.to_str() };
+        if (part.m_valid) continue;
         m_body += "Content-Type: application/http\r\n";
         m_body += "Content-Transfer-Encoding: binary\r\n";
-        m_body += "Content-ID: " + std::to_string(i.first) + "\r\n";
-        m_body += "\r\n" + content + "\r\n";
-        m_body += "--" + m_boundary + "\r\n";
+        m_body += "Content-ID: " + std::to_string(id) + "\r\n\r\n";
+        part.m_request.append_to(m_body);
+        m_body += "\r\n";
+        m_body += boundary;
         ++m_count;
     }
     m_body.pop_back();
