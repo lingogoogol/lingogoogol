@@ -50,6 +50,10 @@ class Handler(fixture['Handler']):
                     self.server.requested_counts.append(count)
                 if self.server.mode in {'near-empty-balance', 'shared-budget', 'dynamic-budget', 'large-budget'}:
                     assert self.server.release.acquire(timeout=20), 'Fixture response was never released'
+                    # The client has deliberately closed outstanding requests at shutdown.
+                    if self.server.stopping.is_set():
+                        self.close_connection = True
+                        return
                 with self.server.lock:
                     self.server.active -= 1
                 if self.server.mode == 'empty-retry' and attempt == 1:
@@ -87,6 +91,7 @@ with tempfile.TemporaryDirectory(prefix='storage-reserve-refill-') as directory:
         server = Server(('127.0.0.1', 0), Handler)
         server.lock = threading.Lock()
         server.release = threading.Semaphore(0)
+        server.stopping = threading.Event()
         server.errors = []
         server.mode = mode
         server.attempts = server.active = server.maximum = 0
@@ -113,6 +118,7 @@ with tempfile.TemporaryDirectory(prefix='storage-reserve-refill-') as directory:
             if mode == 'partial-fill': assert server.requested_counts == [1000, 550], server.requested_counts
             print(run.stdout, end='', flush=True)
         finally:
+            server.stopping.set()
             server.release.release(256)
             server.shutdown(); server.server_close()
     print('PASS: <=2 per-SA / <=4 per-project generateIds refills, 1000/2000 watermarks, zero placeholder POSTs, root before refill and shared budgets 12/28/4/64/80.')

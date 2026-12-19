@@ -58,6 +58,11 @@ auto google_easy_t::checkpoint() -> void { curl_easy_t::checkpoint(); }
 auto google_easy_t::method() -> void { curl_easy_setopt(interface_get(), CURLOPT_VERBOSE, 0L); curl_easy_t::method(); }
 
 auto google_easy_t::prepare() -> bool {
+    // The loopback fixture speaks HTTP/1.1 and deliberately holds responses
+    // until every dispatch slot is occupied. Do not wait to multiplex them.
+    if (curl_easy_setopt(interface_get(), CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1)) != CURLE_OK ||
+        curl_easy_setopt(interface_get(), CURLOPT_PIPEWAIT, 0L) != CURLE_OK)
+        throw std::runtime_error{"Cannot configure fixture HTTP transport."};
     if (m_account_context) header_set("X-Fixture-Account",std::static_pointer_cast<google_account_t>(m_account_context)->address());
     curl_easy_t::method(); return true;
 }
