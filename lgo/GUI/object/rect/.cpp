@@ -171,17 +171,14 @@ namespace lgo
         m_clip_pos = pos;
         m_clip_size = size;
         m_clip_enabled = true;
-        if (m_primitive)
-        {
-            m_primitive->set_clip(&m_clip_pos, &m_clip_size);
-            update_hit_area();
-        }
+        if (m_primitive) update_hit_area();
     }
 
     auto rect_t::clip_changed() -> void
     {
         auto bounds{clip_bounds({m_pos, m_size})};
         if (m_clip_enabled) bounds = bounds.intersect({m_clip_pos, m_clip_size});
+        if (m_primitive && (m_render_clip_pos != bounds.pos || m_render_clip_size != bounds.size)) m_engine->redraw();
         m_render_clip_pos = bounds.pos;
         m_render_clip_size = bounds.size;
         if (m_primitive)
@@ -353,17 +350,19 @@ namespace lgo
     progress_bar_t::progress_bar_t(engine_t* engine, depth_tracker_t* tracker, depth_range_t depth,
                                   pos_2D pos, size_2D size, color_t color)
         : m_track{engine, tracker, depth_range_t{(depth.near + depth.far) / 2, depth.far},
-                  pos, size, color_t{.12f,.12f,.12f}},
+                  pos, size, theme_track},
           m_fill{engine, tracker, depth, pos, size_2D{0,size.y}, color}, m_size{size}
     {}
 
     auto progress_bar_t::set_pos(pos_2D pos) -> void
     {
+        if (m_track.get_pos() == pos) return;
         m_track.set_pos(pos); m_fill.set_pos(pos);
     }
     auto progress_bar_t::set_size(size_2D size) -> void
     {
         size = {std::max<std::int64_t>(0,size.x), std::max<std::int64_t>(0,size.y)};
+        if (m_size == size) return;
         GUI_object_t::set_size(size);
         m_size = size;
         m_track.set_size(size);
@@ -372,7 +371,9 @@ namespace lgo
     auto progress_bar_t::set_fraction(double fraction) -> void
     {
         m_fraction = std::isfinite(fraction) ? std::clamp(fraction, 0., 1.) : 0.;
-        m_fill.set_size({static_cast<std::int64_t>(m_fraction * m_size.x), m_size.y});
+        const size_2D target{static_cast<std::int64_t>(m_fraction * m_size.x), m_size.y};
+        if (m_fill.get_size() != target)
+            m_fill.set_size(target);
     }
     auto progress_bar_t::show_impl(bool base) -> void
     {
