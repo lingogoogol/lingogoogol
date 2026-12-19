@@ -56,6 +56,64 @@ auto app() -> void
         return (std::filesystem::path{value.logfile_path} / log_filename).lexically_normal().string();
     };
     lgo::init_logfile(log_path(settings));
+    std::vector<std::string> auto_upload_paths;
+    bool auto_upload_dispatched{};
+#if defined(_WIN32)
+    {
+        const std::wstring cmdline{GetCommandLineW() ? GetCommandLineW() : L""};
+        std::vector<std::wstring> args;
+        for (std::size_t i{}; i < cmdline.size();)
+        {
+            while (i < cmdline.size() && (cmdline[i] == L' ' || cmdline[i] == L'\t')) ++i;
+            if (i >= cmdline.size()) break;
+            std::wstring token;
+            bool in_quotes{};
+            while (i < cmdline.size())
+            {
+                const wchar_t c{cmdline[i]};
+                if (!in_quotes && (c == L' ' || c == L'\t')) break;
+                if (c == L'"') { in_quotes = !in_quotes; ++i; continue; }
+                token.push_back(c);
+                ++i;
+            }
+            if (!token.empty()) args.push_back(std::move(token));
+        }
+        for (std::size_t i{}; i + 1 < args.size(); ++i)
+        {
+            if (args[i] == L"--auto-upload-list")
+            {
+                try
+                {
+                    auto content = storage_read(std::filesystem::path{args[i + 1]});
+                    if (content.starts_with("\xEF\xBB\xBF"))
+                        content.erase(0, 3);
+                    std::size_t pos_line{};
+                    while (pos_line <= content.size())
+                    {
+                        const auto nl = content.find('\n', pos_line);
+                        std::string line = (nl == std::string::npos)
+                            ? content.substr(pos_line)
+                            : content.substr(pos_line, nl - pos_line);
+                        pos_line = (nl == std::string::npos) ? (content.size() + 1) : (nl + 1);
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                            line.pop_back();
+                        std::size_t first{};
+                        while (first < line.size() && (line[first] == ' ' || line[first] == '\t'))
+                            ++first;
+                        if (first > 0) line.erase(0, first);
+                        if (line.empty() || line.front() == '#') continue;
+                        auto_upload_paths.push_back(std::move(line));
+                    }
+                }
+                catch (const std::exception& error)
+                {
+                    lgo::log_file("Failed to read auto-upload list: " + redact_sensitive_text(error.what()) + "\n");
+                }
+                break;
+            }
+        }
+    }
+#endif
     http_error_log_codes_set(storage_settings_t::parse_http_log_codes(settings.http_log_codes));
     google_batch_t::gzip_enabled_set(settings.batch_gzip);
     if (settings.content_zstd && !content_zstd_available())
@@ -1239,6 +1297,32 @@ auto app() -> void
             const auto auto_cid = ck.clear_id.empty() ? std::nullopt : std::optional<std::string>{ck.clear_id};
             if (begin_clear(active_target, auto_cid, nullptr, true))
                 break;
+        }
+        if (!auto_upload_dispatched && !auto_upload_paths.empty() &&
+            load_state.m_session && !load_state.m_session->clearing &&
+            !persistent.m_switching && !clear_job.valid() &&
+            !settings_job.valid() && !cloud_job.valid() && pending_auto_clears.empty() &&
+            !std::filesystem::exists("clear." + storage_digest(load_state.m_session->storage_id)))
+        {
+            auto_upload_dispatched = true;
+            const std::string target_root{load_state.m_session->root};
+            std::size_t dispatched{};
+            for (const auto& upload_path : auto_upload_paths)
+            {
+                try
+                {
+                    begin_upload_batch(&load_state, load_state.m_session,
+                                       std::vector<std::string>{upload_path}, target_root);
+                    ++dispatched;
+                }
+                catch (const std::exception& error)
+                {
+                    lgo::log_file("Auto-upload queue failed: " + redact_sensitive_text(error.what()) + "\n");
+                }
+            }
+            lgo::log_file("Auto-upload dispatched " + std::to_string(dispatched) + " task(s).\n");
+            if (persistent.m_directory_status && dispatched > 0)
+                persistent.m_directory_status->set_text("已自動排入 " + std::to_string(dispatched) + " 項備份上傳");
         }
 #if defined(__ANDROID__)
         android_set_transfers_active(!load_state.m_task_list.empty());
