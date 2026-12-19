@@ -31,6 +31,7 @@ export
         
         auto queries() const -> const std::map<std::string, std::string>& { return m_query; }
         auto headers() const -> const std::map<std::string, std::string>& { return m_header; }
+        auto append_to(std::string& out) const -> void;
         auto to_str() const -> std::string;
     };
 }
