@@ -97,6 +97,11 @@ auto main() -> int
         check(restored.size()==1 && restored.front()->path()==path && restored.front()->data().at("blob_version")==2 &&
               restored.front()->data().at("time")==timestamp,"Restored upload lost format or timestamp");
         restored.front()->finish();restored.clear();
+        // Allow the background cleanup worker to release its last directory handle.
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds{5};
+        while(std::filesystem::exists(path) && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        check(!std::filesystem::exists(path),"Completed journal was not cleaned up");
         std::cout<<"PASS: versions 0/1/2, mandatory zstd, full incompressible slices, empty frames, uncompressed legacy uploads/checkpoints, malformed frames and versions.\n";
         return 0;
     }

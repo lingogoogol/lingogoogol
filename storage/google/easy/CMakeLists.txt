@@ -15,4 +15,12 @@ target_link_libraries(
     PRIVATE
         common
         storage.google.account
+    PUBLIC
+        storage.google.limiter
 )
+
+if(LGO_BUILD_CONTENT_TESTS)
+    add_executable(google-errors-test "${PROJECT_SOURCE_DIR}/tests/google_errors.cpp")
+    target_link_libraries(google-errors-test PRIVATE common storage.google.easy storage.http.curl.easy)
+    add_test(NAME google-errors COMMAND google-errors-test)
+endif()
