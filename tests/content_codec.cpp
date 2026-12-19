@@ -17,6 +17,41 @@ namespace
     }
     auto blob(const nlohmann::json& name, const std::string& content) -> nlohmann::json
     { return {{"name",name.dump()},{"description",content}}; }
+    auto check_text62_backups() -> void
+    {
+        // Fixed samples from the unversioned writer. '8' and '9' carry five bits.
+        auto tag = nlohmann::json{{"e","62"}};
+        check(content_blob_decode(blob(tag,"")).empty(),"Empty text62 slice failed");
+        check(content_blob_decode(blob(tag,"8H9AIA")) == std::string{"\xf0\xff\0\x80",4},
+              "Mixed-width text62 slice failed");
+        check(content_blob_decode(blob(tag,"94")) == std::string(1,'\xff'),"Final padding failed");
+
+        // The longest possible encoding of 18,750 bytes spans both fields.
+        const std::string head(25000,'9');
+        tag["t"] = std::string(5000,'9');
+        check(content_blob_decode(blob(tag,head)) == std::string(18750,'\xff'),"Tail was lost");
+        reject([&]{content_blob_decode(blob(tag,"94"));});
+        tag["t"] = std::string(5001,'9');
+        reject([&]{content_blob_decode(blob(tag,head));});
+        tag.erase("t");
+        reject([&]{content_blob_decode(blob(tag,"9!"));});
+        reject([&]{content_blob_decode(blob(tag,"95"));});
+        reject([&]{content_blob_decode(blob(tag,"A"));});
+        reject([&]{content_blob_decode(blob(tag,std::string(25001,'A')));});
+
+        // One zstd frame containing 1,024 copies of 'x'.
+        const std::string frame{"KLUv9rAAAaaAAAg8HgBAPsrgAU"};
+        tag["c"] = "zstd";
+        reject([&]{content_blob_decode(blob(tag,frame));});
+        tag["r"] = 1024;
+        check(content_blob_decode(blob(tag,frame)) == std::string(1024,'x'),"Tagged zstd failed");
+        reject([&]{content_blob_decode(blob(tag,"94"));});
+        tag["r"] = 1023;
+        reject([&]{content_blob_decode(blob(tag,frame));});
+        tag["c"] = "unknown";
+        reject([&]{content_blob_decode(blob(tag,frame));});
+    }
+
     auto roundtrip(const std::string& input) -> void
     {
         auto name = nlohmann::json{{"parent","chunk"},{"parent_account","owner"}};
@@ -43,6 +78,7 @@ auto main() -> int
 {
     try
     {
+        check_text62_backups();
         std::mt19937 random{0x14c0de};
         for (std::size_t size=0;size<=200;++size)
         {
