@@ -33,7 +33,15 @@ export namespace lgo
         std::exception_ptr m_refresh_error{};
         std::function<void(size_2D)> m_callback_window_resize{};
         std::function<void(std::uint64_t)> m_callback_frame_rate{};
+        std::function<void(std::vector<std::string>)> m_callback_drop{};
+        std::vector<std::vector<std::string>> m_pending_drops{};
         std::chrono::steady_clock::time_point m_animation_time{std::chrono::steady_clock::now()};
+        // The picture is only drawn again after it has changed.
+        std::atomic_bool m_redraw{ true };
+        bool m_hidden{};
+        std::chrono::milliseconds m_idle_wait{ 50 };
+        std::chrono::steady_clock::time_point m_drawn{};
+        std::chrono::steady_clock::time_point m_rate_reported{};
         std::chrono::steady_clock::duration m_frame_interval{};
         std::chrono::steady_clock::time_point m_next_frame{};
 
@@ -83,6 +91,7 @@ export namespace lgo
         // before a primitive's mutex and hold it through idle waits AND CPU writes.
         mutable std::recursive_mutex m_gpu_mutex{};
         std::set<rect_primitive_t*> m_rect_primitive{};
+        std::vector<rect_primitive_t*> m_retired_rects{};
         std::string m_name{};
         std::deque<std::chrono::steady_clock::time_point> m_frame_time{};
         
@@ -110,6 +119,7 @@ export namespace lgo
         static auto GLFW_callback_wheel(GLFWwindow* window, double x, double y) -> void;
         static auto GLFW_callback_key(GLFWwindow* window, int key, int scancode, int action, int mods) -> void;
         static auto GLFW_callback_char(GLFWwindow* window, unsigned int codepoint) -> void;
+        static auto GLFW_callback_drop(GLFWwindow* window, int count, const char** paths) -> void;
 #if defined(__ANDROID__)
         static auto GLFW_callback_surface(GLFWwindow* window, int available) -> void;
         static auto GLFW_callback_touch_drag(GLFWwindow* window, double x, double y) -> int;
@@ -133,6 +143,7 @@ export namespace lgo
         auto recreate_swap_chain() -> bool;
         auto update_window_size() -> void;
         auto render_frame() -> void;
+        auto drain_retired_rects() noexcept -> void;
         auto render_visible() const -> bool;
 
         auto transition_image_layout
@@ -162,6 +173,10 @@ export namespace lgo
 
         auto message_loop() -> bool;
         auto draw() -> void;
+        // Something on the screen has changed. Can be called by any thread.
+        auto redraw() noexcept -> void { m_redraw = true; }
+        // How long message_loop() may sleep while the picture stays the same.
+        auto idle_wait_set(std::chrono::milliseconds wait) noexcept -> void { m_idle_wait = wait; }
         auto flush() -> void;
         // Raw device/queue/command-pool operations must retain this guard until
         // their command buffers are freed. Recursive for nested primitive updates.
@@ -192,6 +207,7 @@ export namespace lgo
         auto touch_drag_test_set(std::function<bool(pos_2D)> test) -> void { m_touch_drag_test = std::move(test); }
         auto callback_window_resize_set(std::function<void(size_2D)> callback) -> void;
         auto callback_frame_rate_set(std::function<void(std::uint64_t)> callback) -> void;
+        auto callback_drop_set(std::function<void(std::vector<std::string>)> callback) -> void;
         auto get_cursor_pos() -> pos_2D;
         auto device_get() -> vk::raii::Device&;
         auto device_physical_get() -> vk::raii::PhysicalDevice&;

@@ -8,6 +8,8 @@ import lgo.GUI.object.depth_tracker;
 import lgo.GUI.misc;
 import lgo.GUI.object.rect;
 import lgo.GUI.object.rect_border;
+import lgo.GUI.object.scroll;
+import lgo.GUI.object.div;
 import lgo.GUI.object.text;
 import lgo.GUI.object.text_input;
 import lgo.GUI.object.button;
@@ -22,7 +24,11 @@ export namespace lgo
         state_t m_state;
         std::shared_ptr<rect_t> m_backdrop;
         std::shared_ptr<rect_t> m_panel;
-        std::vector<std::pair<std::shared_ptr<GUI_object_t>, pos_2D>> m_children;
+        std::shared_ptr<rect_border_t> m_panel_border;
+        std::shared_ptr<text_line_std_t> m_title;
+        std::shared_ptr<scroll_t> m_scroll;
+        std::shared_ptr<button_classic_std_t> m_cancel_btn;
+        std::shared_ptr<button_classic_std_t> m_confirm_btn;
         std::vector<std::shared_ptr<text_line_std_input_t>> m_inputs;
         struct checkbox_t
         {
@@ -33,14 +39,11 @@ export namespace lgo
         std::vector<checkbox_t> m_checkboxes;
         std::shared_ptr<text_line_std_t> m_error;
         std::optional<bool> m_decision;
+        std::int64_t m_body_height{};
         std::int64_t m_height{};
-        // 720 on desktop; narrower windows (phones) shrink the panel and let a
-        // panel taller than the window scroll.
-        std::int64_t m_width{720};
-        std::int64_t m_scroll{};
-        size_2D m_window{};
+        size_2D m_last_window_size{};
+        std::shared_ptr<button_classic_std_t> m_action;
         engine_t::callback_key_t* m_key{};
-        engine_t::callback_mouse_scroll_t* m_wheel{};
 
       public:
         modal_dialog_t(engine_t* engine, depth_tracker_t* depth, std::string title,
@@ -50,10 +53,10 @@ export namespace lgo
         ~modal_dialog_t()
         {
             if(m_key)m_state.get_engine()->callback_key_remove(m_key);
-            if(m_wheel)m_state.get_engine()->callback_mouse_scroll_remove(m_wheel);
             m_state.clear_state();
         }
         auto resize(size_2D size) -> void;
+        auto cancel() -> void { m_decision = false; }
         auto add_action(std::string label, std::function<void()> callback) -> void;
         auto decision() -> std::optional<bool>
         {
