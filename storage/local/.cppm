@@ -19,6 +19,7 @@ export namespace storage_local
     // Every entry inside `directory` in a stable order; uploads skip `other`.
     auto children(const std::string& directory) -> std::vector<child_t>;
     auto exists(const std::string& path) -> bool;
+    auto kind(const std::string& path) -> kind_t;
     auto size(const std::string& path) -> std::uint64_t;
     // A change stamp stored in task journals to detect modified upload sources.
     auto modified(const std::string& path) -> std::int64_t;
