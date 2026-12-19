@@ -1,3 +1,21 @@
+# 傳輸引擎與離線量測
+
+上傳引擎分開準備切片、派送請求及保存確認紀錄。下載引擎會保留已完成的前綴和可供恢復的進度。舊任務沿用建立時的編碼，新任務使用 text62。讀取端相容性和各項開關見 [README](README.md)。
+
+## 測試方式
+
+以 `-DLGO_BUILD_CONTENT_TESTS=ON` 建置 Windows 的 `bench-pipeline` 目標。準備 Node.js、Python、OpenSSL 與執行時 DLL，選用新的暫存目錄。
+
+```sh
+python tests/bench/run_bench.py --exe <build>/storage/kernel/bench-pipeline.exe --work <scratch> --src small --server store=full --client workers=128,batch=100,download=1
+```
+
+預設使用本機 HTTP/2 模擬服務，搭配 `store=full` 和 `download=1` 可比對下載內容。比較時固定樣本、並行設定、模擬延遲和建置模式，分開記錄上傳與下載耗時。結果只反映測試環境。請勿在離線測試加入 `--live`，該選項會寫入真實雲端空間。
+
+---
+
+以下是歷史調查。舊的編碼、佇列與批次流程已由上述引擎更新。
+
 # 單一服務帳戶傳輸效率調查
 
 ## 2026-11-18：版本 2 與必要 zstd
