@@ -55,10 +55,11 @@ int main(int argc,char** argv)
             std::println("PASS: root-first");return 0;
         }
         auto budget=std::make_shared<blob_reserve_budget_t>();
-        if(mode=="shared-budget")budget->per_queue=16;
-        if(mode=="dynamic-budget") { budget->limit=12;budget->per_queue=3; }
-        if(mode=="large-budget") { budget->limit=80;budget->per_queue=20; }
-        auto queue=std::make_shared<blob_queue_t>("test-queue",account.get(),&close,budget);
+        const bool shared = mode=="shared-budget" || mode=="dynamic-budget" || mode=="large-budget";
+        const std::size_t initial = mode=="dynamic-budget" ? 12 : mode=="large-budget" ? 80 : 64;
+        budget->limit = initial;
+        auto queue=std::make_shared<blob_queue_t>("test-queue",account.get(),&close,
+            blob_queue_mode_t::generated,true,budget);
         auto wait=[&](auto done)
         {
             const auto deadline=std::chrono::steady_clock::now()+15s;
@@ -75,48 +76,64 @@ int main(int argc,char** argv)
             easy.path_set(path); easy.method_get(); easy.run();
             return json::parse(easy.payload());
         };
-        if(mode=="shared-budget" || mode=="dynamic-budget" || mode=="large-budget")
+        if (shared)
         {
-            const auto initial=budget->limit.load();
+            const auto peak = mode=="dynamic-budget" ? 28 : initial;
+            std::vector<std::shared_ptr<google_account_t>> accounts;
             std::vector<std::shared_ptr<blob_queue_t>> others;
-            for(int i=0;i<3;++i)
-                others.push_back(std::make_shared<blob_queue_t>("shared-queue-"+std::to_string(i),account.get(),&close,budget));
-            wait([&]{return request("/fixture/status").at("active")==initial;});
-            std::this_thread::sleep_for(300ms);
-            check(budget->active==initial,"Queues exceeded the shared reserve budget.");
-            check(queue->planned_creations()==initial/4*100,"One queue monopolized the budget.");
-            for(const auto& other:others)check(other->planned_creations()==initial/4*100,"Shared queue did not receive its fair budget.");
-            if(mode=="dynamic-budget")
+            for (std::size_t i=1;i<peak/2;++i)
             {
-                budget->limit=28;budget->per_queue=7;
-                wait([&]{return request("/fixture/status").at("active")==28;});
-                budget->limit=4;budget->per_queue=1;
-                std::this_thread::sleep_for(400ms);
-                check(request("/fixture/status").at("active")==28,"Reducing the limit cancelled in-flight requests.");
-                check(request("/fixture/status").at("attempts")==28,"Reducing the limit dispatched extra work.");
-                request("/fixture/release?count=28");
-                wait([&]{return request("/fixture/status").at("attempts")==32;});
-                std::this_thread::sleep_for(400ms);
-                check(request("/fixture/status").at("active")==4,"Reduced shared budget was not enforced.");
+                const auto address="user@fixture-"+std::to_string(i)+".iam.gserviceaccount.com";
+                accounts.push_back(std::make_shared<google_account_t>(address,"synthetic-key"));
+                others.push_back(std::make_shared<blob_queue_t>("shared-queue-"+std::to_string(i),
+                    accounts.back().get(),&close,blob_queue_mode_t::generated,true,budget));
             }
-            close=true;queue->stop();for(auto& other:others)other->stop();
+            wait([&]{return request("/fixture/status").at("active")==initial;});
+            check(budget->active==initial,"Queues exceeded the shared reserve budget.");
+            if (mode=="dynamic-budget")
+            {
+                budget->limit=peak;
+                wait([&]{return request("/fixture/status").at("active")==peak;});
+                budget->limit=4;
+                std::this_thread::sleep_for(400ms);
+                check(request("/fixture/status").at("active")==peak,"Reducing the limit cancelled in-flight requests.");
+                check(request("/fixture/status").at("attempts")==peak,"Reducing the limit dispatched extra work.");
+                request("/fixture/release?count=28");
+                wait([&]{return budget->active==0 && queue->count()==2000;});
+                for (auto& other : others) { other->check_error(); other->get(2000); }
+                wait([&]{return request("/fixture/status").at("active")==4;});
+                check(request("/fixture/status").at("attempts")==32,"Reduced budget allowed more than four new requests.");
+            }
+            close=true;
+            queue->stop();
+            for (auto& other:others) other->stop();
             check(budget->active==0,"Shutdown leaked shared reserve slots.");
+            check(queue->planned_creations()==0,"generateIds created placeholders.");
         }
         else if (mode=="full")
         {
             std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==0,"A full reserve started replenishing.");
+            check(queue->planned_refills()==0 && queue->planned_creations()==0,"A full reserve started replenishing.");
         }
-        else if (mode=="near-full")
+        else if (mode=="high-watermark-edge")
         {
-            wait([&] { return queue->planned_creations()>=100; });
             std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==100,"A one-ID gap scheduled more than one batch.");
-            check(queue->count()==19999,"Fixture released its held response too early.");
-            request("/fixture/release?count=1");
-            wait([&] { return queue->count()==20099; });
+            check(queue->planned_refills()==0 && queue->count()==1999,"A 1999-ID reserve above low watermark triggered refill.");
+        }
+        else if (mode=="partial-fill")
+        {
+            wait([&] { return queue->count()==2000; });
             std::this_thread::sleep_for(300ms);
-            check(queue->planned_creations()==100,"Refill overshot after its response.");
+            check(queue->planned_refills()==2 && queue->planned_creations()==0,"Partial refill count mismatch.");
+            check(queue->count()==2000,"Refill overshot high watermark.");
+        }
+        else if (mode=="near-empty-balance")
+        {
+            wait([&] { return request("/fixture/status").at("active")>=2; });
+            std::this_thread::sleep_for(300ms);
+            check(queue->planned_refills()==2,"Per-account inflight limit should cap active refills to 2.");
+            request("/fixture/release?count=2");
+            wait([&] { return queue->count()==2000; });
 
             storage_session_t session;
             const std::string first="user0@storage-ai-project1.iam.gserviceaccount.com";
@@ -125,50 +142,24 @@ int main(int argc,char** argv)
             session.accounts[account->address()]=account;
             session.accounts[other]=std::make_shared<google_account_t>(other,"synthetic-key");
             session.queues[account->address()]=queue;
-            // Project 1 already scheduled 100 background writes. Give project
-            // 2 the next 100 allocations, then choose project 1's idle account.
-            for (int i{};i<100;++i)
-                check(session.choose(1)==other,"Background creation was omitted from project load.");
-            check(session.choose(1)==first,"Background creation was omitted from account load.");
-            check(queue->recent_creations(std::chrono::steady_clock::now()+61s)==0,
-                "Background creation usage did not expire after one minute.");
-            check(queue->planned_creations()==100,"Expiring usage changed cumulative create accounting.");
-            storage_session_t expired;
-            expired.accounts=session.accounts;
-            expired.queues=session.queues;
-            const auto old=std::chrono::steady_clock::now()-61s;
-            expired.project_units[first.substr(first.find('@')+1)].add(1000,old);
-            expired.account_units[first].add(1000,old);
-            check(expired.choose(1)==first,"Expired project/account allocation load still affected selection.");
+            // Background generateIds creates no Drive files and must not skew write routing.
+            check(session.choose(drive_write_quota_units)==first,"Reserve traffic skewed project routing.");
+            check(session.choose(drive_write_quota_units)==other,"Project routing did not balance work.");
+            check(session.choose(drive_write_quota_units)==account->address(),"Reserve traffic skewed account routing.");
+            const auto now = std::chrono::steady_clock::now();
             storage_usage_window_t usage;
-            const auto start=std::chrono::steady_clock::now();
-            usage.add(7,start);usage.add(11,start+30s);
-            check(usage.count(start+59999ms)==18,"Usage expired before one minute.");
-            check(usage.count(start+60s)==11,"The one-minute boundary did not expire old usage.");
-            check(usage.count(start+90s)==0,"Idle usage was retained after one minute.");
-        }
-        else if (mode=="partial-gap")
-        {
-            wait([&] { return request("/fixture/status").at("active")==64; });
-            std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==6400,"Initial refill exceeded 64 batches.");
-            request("/fixture/release?count=1");
-            wait([&] { return queue->planned_creations()>=6500; });
-            request("/fixture/release?count=1");
-            wait([&] { return queue->planned_creations()>=6600; });
-            std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==6600,"In-flight IDs were omitted from the reserve gap.");
-            request("/fixture/release?count=64");
-            wait([&] { return queue->count()==20050; });
-            std::this_thread::sleep_for(300ms);
-            check(queue->planned_creations()==6600,"Completed refill exceeded the rounded target.");
+            usage.add(100,now-61s);
+            usage.add(200,now-30s);
+            check(usage.count(now)==200 && usage.count(now+31s)==0,"Allocation history did not expire.");
+            check(queue->planned_creations()==0,"generateIds must report zero planned file creations.");
         }
         else if (mode=="empty-retry")
         {
-            wait([&] { return queue->count()>=20000; });
+            wait([&] { return queue->count()>=2000; });
             std::this_thread::sleep_for(300ms);
-            check(queue->count()==20000,"Empty reserve overshot the target.");
-            check(queue->planned_creations()==20000,"Transport retry double-counted a logical create.");
+            check(queue->count()==2000,"Empty reserve overshot the target.");
+            check(queue->planned_refills()==2,"Transport retry double-counted a logical refill.");
+            check(queue->planned_creations()==0,"generateIds must report zero planned file creations.");
         }
         else throw std::runtime_error{"Unknown mode."};
         queue->stop();

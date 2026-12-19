@@ -10,21 +10,27 @@ export {
     struct blob_reserve_budget_t
     {
         std::atomic_size_t active{};
-        std::atomic_size_t per_queue{64};
         std::atomic_size_t limit{64};
         auto acquire() -> bool
         {
-            auto count=active.load();
-            while(count<limit.load())
-                if(active.compare_exchange_weak(count,count+1))return true;
+            auto count = active.load();
+            while (count < limit.load())
+                if (active.compare_exchange_weak(count, count + 1)) return true;
             return false;
         }
     };
+    enum class blob_queue_mode_t
+    {
+        generated,
+        legacy
+    };
+
     class blob_queue_t
     {
       private:
         std::deque<std::string> m_id{};
-        std::atomic_uint64_t m_count_snapshot{},m_rate_snapshot{};
+        std::unordered_map<std::string, std::size_t> m_id_counts{};
+        std::atomic_uint64_t m_count_snapshot{}, m_rate_snapshot{};
         mutable std::mutex m_mutex{};
         std::mutex m_stop_mutex;
         std::exception_ptr m_error{};
@@ -33,46 +39,72 @@ export {
         std::filesystem::path m_path{};
         std::uint64_t m_file_size{2};
         bool m_needs_recovery{};
+        // Generated IDs cost nothing to replace. This queue takes the whole saved
+        // reserve out of the file when it loads and puts back what is left when it
+        // stops, so handing out IDs needs no disk write and can never repeat one
+        // after a crash. Pre-created legacy blobs keep their durable bookkeeping.
+        bool m_reserve_returned{};
         google_account_t* m_account{};
         const std::atomic_bool* m_close{};
+        blob_queue_mode_t m_mode{ blob_queue_mode_t::generated };
         std::atomic_bool m_stopped{false};
-        // Cumulative logical creates scheduled by this queue, including work
-        // still in flight. Transport retries reuse those logical requests.
+        // Cumulative logical creates/refills scheduled by this queue.
         std::atomic_uint64_t m_planned_creations{};
-        storage_usage_window_t m_creation_usage;
+        std::atomic_uint64_t m_planned_refills{};
+        mutable storage_usage_window_t m_creation_usage;
         bool m_clearing{false};
         bool m_cleared{false};
+        bool m_thread_exited{false};
+        std::size_t m_demand_target{0};
+        std::uint64_t m_wake_seq{0};
         std::deque<std::chrono::steady_clock::time_point> m_cycle_time{};
 
-        curl_multi_worker_t m_worker;
+        std::unique_ptr<curl_multi_worker_t> m_worker{std::make_unique<curl_multi_worker_t>()};
         std::shared_ptr<request_control_t> m_control{std::make_shared<request_control_t>()};
         std::shared_ptr<blob_reserve_budget_t> m_budget;
         auto recover_locked() -> void;
+        auto reserve_return() noexcept -> void;
         auto write_tail_locked(std::uint64_t offset, const std::string& tail) -> void;
         auto append_locked(const std::vector<std::string>& ids) -> void;
         auto trim_locked(std::size_t count) -> void;
+        auto refill_legacy_sync(std::size_t count, const std::atomic_bool* cancelled,
+                                const std::shared_ptr<request_control_t>& task_control = nullptr)
+            -> std::vector<std::string>;
+        auto start_worker_locked() -> void;
         auto process() -> void;
 
       public:
         blob_queue_t(std::filesystem::path path, google_account_t* account, const std::atomic_bool* close,
+                     blob_queue_mode_t mode = blob_queue_mode_t::generated, bool start_worker = true,
                      std::shared_ptr<blob_reserve_budget_t> budget = std::make_shared<blob_reserve_budget_t>());
         ~blob_queue_t();
+        auto start() noexcept -> void;
         auto request_stop() -> void;
         auto stop() -> void;
+        auto is_stopped() const noexcept -> bool
+        {
+            return m_stopped.load(std::memory_order_acquire);
+        }
         auto check_error() const -> void;
         auto retry() -> void;
+        auto mode() const -> blob_queue_mode_t { return m_mode; }
         auto control() -> std::shared_ptr<request_control_t>
         {
             return m_control;
         };
 
         auto get() -> std::string;
-        auto get(std::uint64_t count, const std::atomic_bool* cancelled = nullptr)
+        auto get(std::uint64_t count, const std::atomic_bool* cancelled = nullptr,
+                 const std::shared_ptr<request_control_t>& task_control = nullptr)
             -> std::vector<std::string>;
         auto count() -> std::uint64_t;
         auto planned_creations() const -> std::uint64_t
         {
             return m_planned_creations.load(std::memory_order_relaxed);
+        };
+        auto planned_refills() const -> std::uint64_t
+        {
+            return m_planned_refills.load(std::memory_order_relaxed);
         };
         auto cycle_rate() const -> std::uint64_t;
         auto recent_creations(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) -> std::uint64_t
