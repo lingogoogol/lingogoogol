@@ -6,8 +6,10 @@ target_sources(
         FILE_SET CXX_MODULES
         FILES
             .cppm
+            model.cppm
     PRIVATE
         .cpp
+        model.cpp
 )
 if(ANDROID)
     target_sources(storage.kernel.GUI PRIVATE android.cpp)
@@ -26,6 +28,7 @@ target_link_libraries(
         lgo.GUI
         $<$<BOOL:${WIN32}>:windowscodecs>
         $<$<BOOL:${WIN32}>:ole32>
+        $<$<BOOL:${WIN32}>:shell32>
         $<$<BOOL:${WIN32}>:storage.dialog>
         storage.http
         storage.google
