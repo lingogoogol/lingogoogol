@@ -32,6 +32,17 @@ namespace storage_format
         if (value > own) throw std::runtime_error{"Invalid minimum blob version."};
         return value;
     }
+    inline auto file_content_capacity(const nlohmann::json& name) -> std::uint64_t
+    {
+        const auto oldest = minimum(name);
+        if (name.contains("content_capacity"))
+        {
+            if (name.at("content_capacity") != legacy_content_capacity)
+                throw std::runtime_error{"Invalid file content capacity."};
+            return legacy_content_capacity;
+        }
+        return oldest ? content_capacity : legacy_content_capacity;
+    }
     inline auto folder(const nlohmann::json& name) -> bool
     {
         version(name);
