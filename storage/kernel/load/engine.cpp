@@ -205,6 +205,7 @@ struct upload_run_t
     std::vector<upload_problem_t> problems;
     std::uint64_t undispatched{};
     bool suspended{};
+    std::uint64_t read_generation{};
     std::string error;
 
     std::atomic_bool cancelled{}, planning{true};
@@ -270,7 +271,7 @@ struct upload_run_t
     auto count_objects() const -> std::uint64_t;
 
     // Builders
-    auto build(build_t& job) -> void;
+    auto build(build_t& job, std::uint64_t generation) -> void;
 
     // With engine->mutex held
     auto claim_locked(const std::string& address, std::size_t count) -> void
@@ -818,7 +819,7 @@ auto upload_run_t::give_up_locked(const build_t& job, std::size_t first) -> void
     settle_locked(job.address, contents.size(), cost);
 }
 
-auto upload_run_t::build(build_t& job) -> void
+auto upload_run_t::build(build_t& job, std::uint64_t generation) -> void
 {
     const auto shared = job.chunk;
     const auto& chunk = *shared;
@@ -831,19 +832,23 @@ auto upload_run_t::build(build_t& job) -> void
     {
         std::lock_guard lock{engine->mutex};
         if (cancelled) return false;
-        if (problem || chunk.file->failed)
+        // Several readers can notice the same disconnected drive. A late
+        // result from before suspension must not pause the retried task or
+        // mark its file missing. Requeue only the still-undelivered indices.
+        const bool stale = generation != read_generation;
+        if (!stale && (problem || chunk.file->failed))
         {
             // Whoever takes the remaining jobs of this file will find that it has failed.
             if (problem && !chunk.file->failed.exchange(true)) problems.push_back(std::move(*problem));
             give_up_locked(job, next - done.size());
             return false;
         }
-        if (suspended || !failure.empty())
+        if (stale || !failure.empty())
         {
             next -= done.size();
             job.contents.erase(job.contents.begin(), job.contents.begin() + static_cast<std::ptrdiff_t>(next));
             builds.push_front(std::move(job));
-            if (!failure.empty() && error.empty()) error = std::move(failure);
+            if (!stale && error.empty()) error = std::move(failure);
             return false;
         }
         auto& bin = bins[job.address];
@@ -914,6 +919,7 @@ auto upload_engine_state_t::build_loop(std::stop_token stop) -> void
     {
         std::shared_ptr<upload_run_t> run;
         build_t job;
+        std::uint64_t generation{};
         {
             std::unique_lock lock{mutex};
             const bool found = work.wait(lock, stop, [&]
@@ -925,6 +931,7 @@ auto upload_engine_state_t::build_loop(std::stop_token stop) -> void
                     if (candidate.suspended || candidate.cancelled || !candidate.error.empty() ||
                         candidate.builds.empty()) continue;
                     run = runs[index];
+                    generation = candidate.read_generation;
                     job = std::move(candidate.builds.front());
                     candidate.builds.pop_front();
                     next_run = index + 1;
@@ -934,7 +941,7 @@ auto upload_engine_state_t::build_loop(std::stop_token stop) -> void
             });
             if (!found) return;
         }
-        run->build(job);
+        run->build(job, generation);
     }
 }
 
@@ -942,6 +949,7 @@ auto upload_run_t::suspend_locked() -> void
 {
     if (suspended) return;
     suspended = true;
+    ++read_generation;
     engine->bytes -= std::min(engine->bytes, bytes);
     engine->objects -= std::min(engine->objects, objects);
     // Encoded content can be rebuilt from the file at any time; do not keep it.
