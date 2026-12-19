@@ -273,10 +273,8 @@ namespace
             });
     }
 
-    // Build replacement file indices off to the side. Legacy slices can hold
-    // 18,750 raw bytes, but zstd's worst-case bound only fits 18,600 bytes in
-    // the current wire limit. Merely changing version tags would corrupt data
-    // or exceed Drive's description limit; stream and repartition the bytes.
+    // Keep the upgrade's original slice boundaries so an interrupted update
+    // can reuse the replacement IDs and checkpoints already on disk.
     using node_index_t = std::map<std::string,const nlohmann::json*>;
 
     auto upgrade_file(directory_task_t& task, directory_io_t& easy,
@@ -323,7 +321,8 @@ namespace
                 parallel(task,0,[&]{return slices.size();},[&](std::size_t i)
                 {
                     auto name = nlohmann::json{{"parent",chunk},{"parent_account",task.m_session->owner(chunk)}};
-                    auto content = content_blob_encode(std::move(slices[i]),name);
+                    name["version"] = storage_format::current_version;
+                    auto content = content_blob_encode(std::move(slices[i]), false, name);
                     return easy.update_async({ids[i],name.dump(),std::move(content)});
                 },[](std::size_t,std::string)->response_t{return {};});
                 const auto name = nlohmann::json{{"version",storage_format::current_version},
@@ -363,6 +362,7 @@ namespace
             for (std::size_t i=new_pages.size();i-- > 0;)
             {
                 auto name = original;
+                name.erase("content_capacity");
                 name["version"] = storage_format::current_version;
                 name["version_min"] = storage_format::current_version;
                 if (!name.contains("time")) name["time"] = task.m_journal->field("time").value();
@@ -599,7 +599,8 @@ auto directory_execute(directory_task_t& task) -> void
         std::map<std::string,std::string> copies;
         for (const auto& [group,originals] : groups)
         {
-            const auto address = task_owner(task,"copy-group:"+group,originals.size());
+            const auto address = task_owner(task,"copy-group:"+group,
+                static_cast<std::uint64_t>(originals.size()) * drive_write_quota_units);
             for (std::size_t offset{}; offset<originals.size(); offset+=100)
             {
                 const auto count = std::min<std::size_t>(100,originals.size()-offset);
