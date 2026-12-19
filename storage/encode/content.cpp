@@ -1,6 +1,7 @@
 module;
 #include <nlohmann/json.hpp>
 #include "storage/blob_format.hpp"
+#include "storage/base64url.hpp"
 #ifdef LGO_HAVE_ZSTD
 #include <zstd.h>
 #endif
@@ -9,68 +10,162 @@ import std;
 
 namespace
 {
-    constexpr std::uint64_t content_size_max_base64{18750};
-    constexpr std::size_t description_limit{25000};
-
-    // Some unversioned backups use the explicit "e":"62" tag. Symbols 0..59
-    // encode six bits. '8' and '9' encode 11110 and 11111 respectively.
-    auto decode_text62(std::string_view head, std::string_view tail) -> std::string
+    auto compress(std::string_view raw) -> std::string
     {
-        constexpr std::string_view alphabet{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"};
-        constexpr auto max_symbols = content_size_max_base64 * 8 / 5;
-        if ((!tail.empty() && head.size() != description_limit) || head.size() + tail.size() > max_symbols)
-            throw std::runtime_error{"Invalid text62 tail."};
-
-        std::string raw;
-        raw.reserve(content_size_max_base64);
-        unsigned bits{}, count{};
-        for (const auto part : {head, tail})
-        {
-            for (const char c : part)
-            {
-                const auto index = alphabet.find(c);
-                if (index == std::string_view::npos)
-                    throw std::runtime_error{"Invalid text62 character."};
-                const unsigned width = index < 60 ? 6 : 5;
-                const auto value = static_cast<unsigned>(index < 60 ? index : index - 30);
-                bits = (bits << width) | value;
-                count += width;
-                if (count < 8) continue;
-                if (raw.size() == content_size_max_base64)
-                    throw std::runtime_error{"Decoded content exceeds capacity."};
-                count -= 8;
-                raw.push_back(static_cast<char>((bits >> count) & 0xffu));
-            }
-        }
-        // Only the last symbol may be padded, with at most five zero bits.
-        if (count > 5 || (bits & ((1u << count) - 1)))
-            throw std::runtime_error{"Invalid text62 padding."};
-        return raw;
-    }
-}
-
-auto content_blob_encode(std::string raw, nlohmann::json& name, std::uint64_t version) -> std::string
-{
-    if (raw.size() > (version ? storage_format::content_capacity : content_size_max_base64))
-        throw std::runtime_error{"Content raw slice exceeds capacity."};
-    storage_format::version(nlohmann::json{{"version",version}});
-    if (version) name["version"] = version;
-    else name.erase("version");
 #ifdef LGO_HAVE_ZSTD
-    if (version)
-    {
         std::string compressed(ZSTD_compressBound(raw.size()), '\0');
         const auto size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 3);
         if (ZSTD_isError(size)) throw std::runtime_error{ZSTD_getErrorName(size)};
         compressed.resize(size);
-        raw = std::move(compressed);
+        return compressed;
+#else
+        (void)raw;
+        throw std::runtime_error{"This upload requires a build with zstd."};
+#endif
+    }
+
+    constexpr std::uint64_t content_size_max_base64{18750};
+    constexpr std::size_t description_characters{25000};
+
+    constexpr std::string_view text62_symbols{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"};
+    constexpr unsigned text62_long{60};  // the first ones stand for six bits
+    // The worst case: five bits for every character.
+    constexpr auto text62_size_max(std::size_t raw) -> std::size_t { return raw * 8 / 5 + 1; }
+
+    struct text62_bits_t { std::uint8_t value{}, length{}; };
+    constexpr auto text62_bits = []
+    {
+        std::array<text62_bits_t, 256> result{};
+        for (unsigned i{}; i < text62_symbols.size(); ++i)
+            result[static_cast<unsigned char>(text62_symbols[i])] = i < text62_long
+                ? text62_bits_t{static_cast<std::uint8_t>(i), 6}
+                : text62_bits_t{static_cast<std::uint8_t>(i - 30), 5};
+        return result;
+    }();
+}
+
+auto text62_encode(std::string_view raw) -> std::string
+{
+    std::string text;
+    text.resize_and_overwrite(text62_size_max(raw.size()), [&](char* const begin, std::size_t)
+    {
+        auto* out = begin;
+        std::uint64_t bits{};  // the next ones, starting at the highest
+        unsigned count{};
+        for (std::size_t next{}; next < raw.size() || count;)
+        {
+            while (count <= 56 && next < raw.size())
+            {
+                bits |= std::uint64_t{static_cast<unsigned char>(raw[next++])} << (56 - count);
+                count += 8;
+            }
+            // Zeros follow the last bit.
+            for (const unsigned enough = next < raw.size() ? 6 : 1; count >= enough;)
+            {
+                const auto value = static_cast<unsigned>(bits >> 58);
+                const unsigned length = value < text62_long ? 6 : 5;
+                *out++ = text62_symbols[value < text62_long ? value : 30 + value / 2];
+                bits <<= length;
+                count -= std::min(count, length);
+            }
+        }
+        return static_cast<std::size_t>(out - begin);
+    });
+    return text;
+}
+
+auto text62_decode(std::string_view text, std::string_view rest) -> std::string
+{
+    std::string raw;
+    raw.resize_and_overwrite((text.size() + rest.size()) * 6 / 8, [&](char* const begin, std::size_t)
+    {
+        auto* out = begin;
+        std::uint32_t bits{};
+        unsigned count{};
+        for (const auto part : {text, rest})
+            for (const char c : part)
+            {
+                const auto [value, length] = text62_bits[static_cast<unsigned char>(c)];
+                if (!length) throw std::runtime_error{"Invalid character in content."};
+                bits = bits << length | value;
+                count += length;
+                if (count < 8) continue;
+                count -= 8;
+                *out++ = static_cast<char>(bits >> count);
+            }
+        if (count > 5 || (bits & ((1U << count) - 1))) throw std::runtime_error{"Content is incomplete."};
+        return static_cast<std::size_t>(out - begin);
+    });
+    return raw;
+}
+
+auto content_zstd_available() -> bool
+{
+#ifdef LGO_HAVE_ZSTD
+    return true;
+#else
+    return false;
+#endif
+}
+
+auto content_blob_encode(std::string raw, bool zstd,
+                         nlohmann::json& name) -> std::string
+{
+    if (raw.size() > content_size_max_base64)
+        throw std::runtime_error{"Content raw slice exceeds capacity."};
+    for (const auto* key : {"c", "r", "e", "t"}) name.erase(key);
+#ifdef LGO_HAVE_ZSTD
+    if (zstd)
+    {
+        auto compressed = compress(raw);
+        if (compressed.size() < raw.size())
+        {
+            name["c"] = "zstd";
+            name["r"] = raw.size();
+            raw = std::move(compressed);
+        }
     }
 #else
-    if (version) throw std::runtime_error{"New uploads require a build with zstd."};
+    (void)zstd; // New uploads ignore the unavailable option; tagged downloads fail explicitly.
 #endif
-    auto content = base64url_encode(std::move(raw));
-    if (content.size() > 25000) throw std::runtime_error{"Content character limit exceeded."};
-    return content;
+    auto text = text62_encode(raw);
+    name["e"] = "62";
+    if (text.size() > description_characters)
+    {
+        name["t"] = text.substr(description_characters);
+        text.resize(description_characters);
+    }
+    return text;
+}
+
+auto content_blob_encode(std::string raw, nlohmann::json& name, std::uint64_t version) -> std::string
+{
+    return content_blob_encode_legacy(std::move(raw), name, version);
+}
+
+auto content_blob_encode_legacy(std::string raw, nlohmann::json& name, std::uint64_t version) -> std::string
+{
+    storage_format::version(nlohmann::json{{"version",version}});
+    if (raw.size() > (version ? storage_format::content_capacity : content_size_max_base64))
+        throw std::runtime_error{"Content raw slice exceeds capacity."};
+    if (version)
+    {
+        name["version"] = version;
+        raw = compress(raw);
+    }
+    else name.erase("version");
+    return base64url_encode(std::move(raw));
+}
+
+namespace
+{
+    auto byte_length(const nlohmann::json& name, const char* key, std::uint64_t limit) -> std::size_t
+    {
+        const auto& value = name.at(key);
+        if (!value.is_number_unsigned() || value.get<std::uint64_t>() > limit)
+            throw std::runtime_error{"Invalid content byte length."};
+        return value.get<std::size_t>();
+    }
 }
 
 auto content_blob_decode(const nlohmann::json& blob) -> std::string
@@ -78,26 +173,37 @@ auto content_blob_decode(const nlohmann::json& blob) -> std::string
     // Old saved responses may only contain description; absence means legacy.
     const auto name = blob.contains("name") ? nlohmann::json::parse(blob.at("name").get<std::string>())
                                             : nlohmann::json::object();
-    const auto& content = blob.at("description").get_ref<const std::string&>();
-    if (content.size() > description_limit) throw std::runtime_error{"Content character limit exceeded."};
     const auto version = storage_format::version(name);
-    const bool text62 = version == 0 && name.contains("e") && name.at("e") == "62";
-    const std::string_view tail = text62 && name.contains("t")
-        ? std::string_view{name.at("t").get_ref<const std::string&>()} : std::string_view{};
-    auto raw = text62 ? decode_text62(content, tail) : base64url_decode(content);
+    const bool versioned_base64 = version && !name.contains("e");
+    const auto& content = blob.at("description").get_ref<const std::string&>();
+    if (content.size() > description_characters) throw std::runtime_error{"Content character limit exceeded."};
+    std::string raw;
+    // The original unversioned reader ignored unrelated encoding hints.
+    const bool ignored_hint = !version && name.contains("e") && name.at("e") != "62";
+    if (!name.contains("e") || ignored_hint)
+    {
+        auto decoded = storage_base64url::decode(content);
+        if (!decoded) throw std::runtime_error{"Invalid Base64URL download content."};
+        raw = std::move(*decoded);
+    }
+    else if (name.at("e") == "62")
+    {
+        const auto rest = name.value("t", "");
+        if (!rest.empty() && content.size() != description_characters) throw std::runtime_error{"Content is incomplete."};
+        if (rest.size() > text62_size_max(content_size_max_base64) - description_characters)
+            throw std::runtime_error{"Content character limit exceeded."};
+        raw = text62_decode(content, rest);
+    }
+    else throw std::runtime_error{"Unsupported content encoding."};
     if (raw.size() > content_size_max_base64) throw std::runtime_error{"Decoded content exceeds capacity."};
-    // Untagged legacy data remains raw, even when it resembles a zstd frame.
-    if (version == 0 && !(text62 && name.contains("c"))) return raw;
-    if (text62 && (name.at("c") != "zstd" || !name.contains("r") || !name.at("r").is_number_unsigned()))
-        throw std::runtime_error{"Invalid text62 compression metadata."};
+    if (ignored_hint || (!versioned_base64 && !name.contains("c"))) return raw;
+    if (name.contains("c") && name.at("c") != "zstd") throw std::runtime_error{"Unknown content compression."};
 #ifdef LGO_HAVE_ZSTD
-    // Bound allocation, require one complete frame, reject trailing data and wrong output length.
     const auto frame_size = ZSTD_getFrameContentSize(raw.data(), raw.size());
-    if (frame_size > content_size_max_base64 || (text62 && name.at("r") != frame_size))
-        throw std::runtime_error{"Invalid zstd content size."};
-    const auto size = static_cast<std::size_t>(frame_size);
-    if (ZSTD_findFrameCompressedSize(raw.data(), raw.size()) != raw.size() ||
-        ZSTD_getFrameContentSize(raw.data(), raw.size()) != size)
+    const auto size = versioned_base64 ? frame_size : byte_length(name, "r", content_size_max_base64);
+    // Bound allocation, require one complete frame, reject trailing data and wrong output length.
+    if (size > content_size_max_base64 || frame_size != size ||
+        ZSTD_findFrameCompressedSize(raw.data(), raw.size()) != raw.size())
         throw std::runtime_error{"Invalid zstd content frame or size."};
     std::string output(size, '\0');
     const auto decoded = ZSTD_decompress(output.data(), output.size(), raw.data(), raw.size());
